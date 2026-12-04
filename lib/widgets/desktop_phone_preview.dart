@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../theme/app_theme.dart';
+
 class DesktopPhonePreview extends StatelessWidget {
   const DesktopPhonePreview({super.key, required this.child});
 
@@ -11,7 +13,7 @@ class DesktopPhonePreview extends StatelessWidget {
   static const _frameSize = Size(430, 900);
   static const _screenSize = Size(410, 880);
   static const _frameColor = Color(0xFF202824);
-  static const _screenColor = Color(0xFFF7F5EE);
+  static const _screenColor = AppColors.background;
 
   bool get _isDesktop =>
       kIsWeb ||
@@ -148,7 +150,7 @@ class _PhoneFrame extends StatelessWidget {
                         Text(
                           TimeOfDay.now().format(context),
                           style: const TextStyle(
-                            color: Color(0xFF29352D),
+                            color: AppColors.text,
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
                           ),
@@ -179,7 +181,7 @@ class _PhoneFrame extends StatelessWidget {
                         height: 4,
                         child: DecoratedBox(
                           decoration: BoxDecoration(
-                            color: Color(0xFF29352D),
+                            color: AppColors.text,
                             borderRadius: BorderRadius.all(Radius.circular(4)),
                           ),
                         ),

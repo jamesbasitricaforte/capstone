@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../data/marketplace_repository.dart';
 import '../models/marketplace_messaging.dart';
+import '../theme/app_theme.dart';
 import 'profile_photo_avatar.dart';
 
 class MarketplaceMessagesPage extends StatelessWidget {
@@ -54,7 +55,7 @@ class MarketplaceMessagesPage extends StatelessWidget {
             ),
             const Text(
               'Private chats with buyers and vendors.',
-              style: TextStyle(color: Colors.black54),
+              style: TextStyle(color: AppColors.muted),
             ),
             if (isLoading) const LinearProgressIndicator(),
             if (error != null) ...[
@@ -75,7 +76,7 @@ class MarketplaceMessagesPage extends StatelessWidget {
                 child: Text(
                   'No conversations yet. Open a listing and choose Contact vendor to start a chat.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.black54),
+                  style: TextStyle(color: AppColors.muted),
                 ),
               )
             else
@@ -243,6 +244,61 @@ class _MarketplaceConversationDialogState
     }
   }
 
+  Future<void> _reportOtherParticipant() async {
+    final isBuyer = widget.currentUserId == widget.conversation.buyerUid;
+    final targetUserId = isBuyer
+        ? widget.conversation.vendorUid
+        : widget.conversation.buyerUid;
+    final detailsController = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Report this user'),
+        content: TextField(
+          controller: detailsController,
+          minLines: 2,
+          maxLines: 5,
+          maxLength: 2000,
+          decoration: const InputDecoration(
+            labelText: 'Details (optional)',
+            hintText: 'Describe the issue with this conversation.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Submit report'),
+          ),
+        ],
+      ),
+    );
+    final details = detailsController.text.trim();
+    detailsController.dispose();
+    if (confirmed != true || !mounted) return;
+    try {
+      await widget.repository.reportVendor(
+        vendorId: targetUserId,
+        reason: 'Inappropriate messages or behavior',
+        details: details,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Your report has been submitted for review.'),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(() => _sendError = 'Could not submit report: $error');
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final isBuyer = widget.currentUserId == widget.conversation.buyerUid;
@@ -276,6 +332,11 @@ class _MarketplaceConversationDialogState
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
+          ),
+          IconButton(
+            tooltip: 'Report this user',
+            onPressed: _reportOtherParticipant,
+            icon: const Icon(Icons.flag_outlined),
           ),
         ],
       ),
@@ -333,8 +394,8 @@ class _MarketplaceConversationDialogState
                             Flexible(
                               child: Card(
                                 color: mine
-                                    ? const Color(0xFFE9EFE5)
-                                    : const Color(0xFFF4F4F0),
+                                    ? AppColors.secondary
+                                    : AppColors.background,
                                 child: Padding(
                                   padding: const EdgeInsets.all(8),
                                   child: Column(

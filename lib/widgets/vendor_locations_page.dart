@@ -7,12 +7,13 @@ import 'package:latlong2/latlong.dart';
 import '../data/location_services.dart';
 import '../data/marketplace_repository.dart';
 import '../models/vendor_location.dart';
+import '../theme/app_theme.dart';
 import 'vendor_map_view.dart';
 
-const _forest = Color(0xFF245A40);
-const _paper = Color(0xFFFFFEFA);
-const _muted = Color(0xFF777D75);
-const _line = Color(0xFFE5E5DC);
+const _forest = AppColors.primary;
+const _paper = AppColors.surface;
+const _muted = AppColors.muted;
+const _line = AppColors.outline;
 
 class VendorLocationsPage extends StatefulWidget {
   const VendorLocationsPage({
@@ -430,7 +431,7 @@ class _VendorLocationsPageState extends State<VendorLocationsPage> {
                     ),
                     child: ListTile(
                       leading: const CircleAvatar(
-                        backgroundColor: Color(0xFFE9EFE5),
+                        backgroundColor: AppColors.secondary,
                         child: Icon(Icons.storefront_outlined, color: _forest),
                       ),
                       title: Text(
@@ -462,7 +463,7 @@ class _VendorLocationsPageState extends State<VendorLocationsPage> {
             ],
             if (_selectedVendor != null)
               Card(
-                color: const Color(0xFFE9EFE5),
+                color: AppColors.secondary,
                 elevation: 0,
                 child: ListTile(
                   leading: const Icon(Icons.location_on, color: _forest),
@@ -779,7 +780,7 @@ class _LocationSelectionNotice extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Card(
-      color: const Color(0xFFE9EFE5),
+      color: AppColors.secondary,
       elevation: 0,
       child: Padding(
         padding: const EdgeInsets.all(14),
@@ -876,7 +877,7 @@ class _MapDescription extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Card(
-      color: const Color(0xFFE9EFE5),
+      color: AppColors.secondary,
       elevation: 0,
       child: Padding(
         padding: const EdgeInsets.all(14),

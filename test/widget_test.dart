@@ -1217,8 +1217,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Browse as guest'));
     await tester.pumpAndSettle();
-    expect(find.text('Search tomatoes, mangoes, pechay...'), findsNothing);
-    expect(find.text('Fresh Tomatoes'), findsNothing);
+    expect(find.text('Search produce, category, or vendor'), findsOneWidget);
+    expect(find.text('Fresh Tomatoes'), findsOneWidget);
     await openMarketFromExplore(tester);
 
     expect(

@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../data/location_services.dart';
 import '../models/vendor_location.dart';
+import '../theme/app_theme.dart';
 
 const _defaultMapLatitudeValue = String.fromEnvironment(
   'MAP_DEFAULT_LATITUDE',
@@ -96,7 +97,7 @@ class VendorMapView extends StatelessWidget {
                         : () => onVendorSelected!(vendor),
                     child: const Icon(
                       Icons.location_on,
-                      color: Color(0xFF245A40),
+                      color: AppColors.primary,
                       size: 42,
                     ),
                   ),

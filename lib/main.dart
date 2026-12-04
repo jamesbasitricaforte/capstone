@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'data/firestore_image_compressor.dart';
+import 'data/admin_authorization.dart';
 import 'data/marketplace_repository.dart';
 import 'data/firebase_marketplace_repository.dart';
 import 'data/marketplace_service.dart';
@@ -19,10 +21,12 @@ import 'models/produce_listing.dart';
 import 'models/vendor_location.dart';
 import 'models/vendor_store_profile.dart';
 import 'widgets/desktop_phone_preview.dart';
+import 'widgets/admin_dashboard.dart';
 import 'widgets/marketplace_messages_page.dart';
 import 'widgets/profile_photo_avatar.dart';
 import 'widgets/vendor_locations_page.dart';
 import 'widgets/vendor_store_page.dart';
+import 'theme/app_theme.dart';
 
 import 'package:firebase_core/firebase_core.dart';
 
@@ -30,14 +34,16 @@ import 'firebase_options.dart';
 
 import 'package:latlong2/latlong.dart';
 
-const _forest = Color(0xFF245A40);
-const _deepForest = Color(0xFF183F30);
-const _leaf = Color(0xFF84966F);
-const _cream = Color(0xFFF7F5EE);
-const _paper = Color(0xFFFFFEFA);
-const _ink = Color(0xFF29352D);
-const _muted = Color(0xFF777D75);
-const _line = Color(0xFFE5E5DC);
+const _forest = AppColors.primary;
+const _deepForest = AppColors.primaryDark;
+const _leaf = Color(0xFF4F806A);
+const _cream = AppColors.background;
+const _paper = AppColors.surface;
+const _ink = AppColors.text;
+const _muted = AppColors.muted;
+const _line = AppColors.outline;
+const _softGreen = AppColors.secondary;
+const _accent = AppColors.accent;
 const _heroProduceImageAsset = 'assets/images/produce_market_hero.jpg';
 const _homeBackgroundImageUrl =
     'https://images.unsplash.com/photo-1542838132-92c53300491e?crop=entropy&cs=tinysrgb&fit=crop&fm=jpg&q=85&w=2000';
@@ -73,64 +79,7 @@ class MyApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       builder: (context, child) =>
           DesktopPhonePreview(child: child ?? const SizedBox.shrink()),
-      theme: ThemeData(
-        useMaterial3: true,
-        scaffoldBackgroundColor: _cream,
-        colorScheme:
-            ColorScheme.fromSeed(
-              seedColor: _forest,
-              brightness: Brightness.light,
-            ).copyWith(
-              primary: _forest,
-              secondary: _leaf,
-              surface: _paper,
-              onSurface: _ink,
-            ),
-        appBarTheme: const AppBarTheme(
-          backgroundColor: _paper,
-          foregroundColor: _ink,
-          surfaceTintColor: Colors.transparent,
-        ),
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: _paper,
-          hintStyle: const TextStyle(color: _muted),
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 16,
-            vertical: 14,
-          ),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: _line),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: _line),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: _forest, width: 1.5),
-          ),
-        ),
-        filledButtonTheme: FilledButtonThemeData(
-          style: FilledButton.styleFrom(
-            backgroundColor: _forest,
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-            ),
-          ),
-        ),
-        chipTheme: ChipThemeData(
-          backgroundColor: _paper,
-          selectedColor: _forest,
-          side: const BorderSide(color: _line),
-          shape: const StadiumBorder(),
-          labelStyle: const TextStyle(color: _ink),
-          secondaryLabelStyle: const TextStyle(color: Colors.white),
-        ),
-      ),
+      theme: AppTheme.light,
       home: MarketplaceScreen(
         repository: repository ?? _defaultMarketplaceRepository(),
         deviceLocationService: deviceLocationService,
@@ -377,6 +326,20 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
 
   Future<void> _initialize() async {
     try {
+      final currentUser = Firebase.apps.isEmpty
+          ? null
+          : FirebaseAuth.instance.currentUser;
+      final isAdmin =
+          currentUser != null && await hasSuperAdminAccess(currentUser);
+      if (!mounted) return;
+      if (isAdmin) {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const AdminDashboardScreen()),
+        );
+        if (!mounted) return;
+        await _loadListings();
+        return;
+      }
       final account = await _service.restoreSession();
       if (!mounted) return;
       if (account != null) {
@@ -413,6 +376,12 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         _watchConversations();
       }
     } on MarketplaceApiException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loadError = error;
+        _isLoading = false;
+      });
+    } catch (error) {
       if (!mounted) return;
       setState(() {
         _loadError = error;
@@ -1376,6 +1345,16 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
       final signedIn = await _showSignIn(initialAccountType: 'Vendor');
       if (!signedIn || !mounted || _signedInRole != 'Vendor') return;
     }
+    if (_signedInAccount?.vendorApprovalStatus != 'approved') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Your vendor application must be approved before you can publish listings.',
+          ),
+        ),
+      );
+      return;
+    }
     final listings = await showDialog<List<ProduceListing>>(
       context: context,
       builder: (context) => _NewListingDialog(
@@ -1519,7 +1498,7 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Verification request saved on this device. It is not an official verification.',
+            'Your vendor application has been submitted for review.',
           ),
         ),
       );
@@ -1532,10 +1511,11 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
   }
 
   Future<void> _reportVendor(ProduceListing listing) async {
-    if (!await _ensureBuyerAccess(action: 'report a vendor') || !mounted) {
+    if (!await _ensurePurchaserAccess(action: 'report this listing') ||
+        !mounted) {
       return;
     }
-    final vendorId = listing.ownerEmail ?? listing.ownerUid;
+    final vendorId = listing.ownerUid ?? listing.ownerEmail;
     if (vendorId == null || vendorId.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -1556,13 +1536,12 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         vendorId: vendorId,
         reason: report.reason,
         details: report.details,
+        listingId: report.reportProduct ? listing.id : null,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text(
-            'Report saved on this device only. It has not been sent to a review team.',
-          ),
+          content: Text('Your report has been submitted for review.'),
         ),
       );
     } catch (error) {
@@ -2401,6 +2380,9 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
       return _GuestAccessPage(
         onCreateAccount: () => _showSignIn(createAccount: true),
         onSignIn: () => _showSignIn(),
+        onAdminLogin: () => Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const AdminLoginScreen()),
+        ),
         onBrowseAsGuest: () => setState(() {
           _isGuestBrowsing = true;
           _section = _Section.explore;
@@ -2535,7 +2517,6 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
                 'Available produce nearby',
                 style: TextStyle(
                   color: _deepForest,
-                  fontFamily: 'Georgia',
                   fontSize: 30,
                   fontWeight: FontWeight.w600,
                 ),
@@ -2709,10 +2690,168 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
   }
 
   Widget _buildExplorePage() {
+    final displayName = _signedInRole == 'Vendor'
+        ? _signedInVendorAccount?.companyName
+        : _signedInAccount?.fullName;
+    final greetingName = displayName?.trim().isNotEmpty == true
+        ? displayName!.trim()
+        : _signedInRole == null
+        ? 'neighbor'
+        : _signedInRole!.toLowerCase();
+    final featuredListings = _visibleListings.take(4).toList();
+
     return ListView(
       padding: EdgeInsets.zero,
       children: [
         const _HeroSection(),
+        Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1120),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 28, 20, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Welcome, $greetingName',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleLarge
+                        ?.copyWith(fontSize: 22, color: _deepForest),
+                  ),
+                  const SizedBox(height: 5),
+                  const Text(
+                    'Find something fresh from your local market.',
+                    style: TextStyle(color: _muted),
+                  ),
+                  const SizedBox(height: 18),
+                  TextField(
+                    controller: _searchController,
+                    textInputAction: TextInputAction.search,
+                    onChanged: (value) => setState(() => _query = value),
+                    onSubmitted: (_) => _setSection(_Section.market),
+                    decoration: InputDecoration(
+                      hintText: 'Search produce, category, or vendor',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: _query.isEmpty
+                          ? null
+                          : IconButton(
+                              tooltip: 'Clear search',
+                              onPressed: () {
+                                _searchController.clear();
+                                setState(() => _query = '');
+                              },
+                              icon: const Icon(Icons.close),
+                            ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final category in const [
+                          'All produce',
+                          'Vegetables',
+                          'Fruits',
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ChoiceChip(
+                              label: Text(category),
+                              selected: _category == category,
+                              onSelected: (_) {
+                                setState(() {
+                                  _category = category;
+                                  _section = _Section.market;
+                                });
+                              },
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Fresh picks for you',
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => _setSection(_Section.market),
+                        child: const Text('See all'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  if (_isLoading)
+                    const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(20),
+                        child: CircularProgressIndicator(),
+                      ),
+                    )
+                  else if (featuredListings.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 14),
+                      child: Text(
+                        'New local listings will appear here.',
+                        style: TextStyle(color: _muted),
+                      ),
+                    )
+                  else
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final columns = constraints.maxWidth >= 760 ? 2 : 1;
+                        const gap = 14.0;
+                        final cardWidth =
+                            (constraints.maxWidth - gap * (columns - 1)) /
+                            columns;
+                        return Wrap(
+                          spacing: gap,
+                          runSpacing: gap,
+                          children: featuredListings.map((listing) {
+                            final profile =
+                                _vendorStoreProfiles[_vendorIdForListing(
+                                  listing,
+                                )];
+                            final vendorCanManage =
+                                _signedInRole == 'Vendor' &&
+                                (listing.isMine ||
+                                    listing.ownerEmail == _signedInEmail);
+                            return SizedBox(
+                              width: cardWidth,
+                              child: _ProduceCard(
+                                listing: listing,
+                                canDelete: _signedInRole == 'Vendor',
+                                canRepost: vendorCanManage,
+                                canSave:
+                                    _signedInRole == null ||
+                                    _signedInRole == 'Buyer',
+                                isSaved: _savedListingIds.contains(listing.id),
+                                onDelete: () => _deleteVendorListing(listing),
+                                onRepost: () => _repostVendorListing(listing),
+                                onToggleSaved: () =>
+                                    _toggleSavedListing(listing),
+                                onView: () => _showListingDetails(listing),
+                                onOpenVendorStore: () =>
+                                    _openVendorStore(listing),
+                                vendorPhotoUrl: profile?.profilePhotoUrl,
+                                vendorPhotoBytes: profile?.profilePhotoBytes,
+                              ),
+                            );
+                          }).toList(),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
         const _ExploreHighlights(),
         if (_signedInRole != 'Vendor')
           _VendorCallout(onStartSelling: _showNewListingForm),
@@ -2763,7 +2902,7 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 1260),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(24, 50, 24, 44),
+              padding: const EdgeInsets.fromLTRB(16, 28, 16, 36),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -3045,11 +3184,7 @@ class _MarketplaceHeader extends StatelessWidget {
                 color: _forest,
                 shape: BoxShape.circle,
               ),
-              child: const Icon(
-                Icons.eco_outlined,
-                color: Color(0xFFDDEB78),
-                size: 27,
-              ),
+              child: const Icon(Icons.eco_outlined, color: _accent, size: 27),
             ),
             const SizedBox(width: 12),
             Expanded(
@@ -3067,7 +3202,6 @@ class _MarketplaceHeader extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 17,
                         fontWeight: FontWeight.w700,
-                        fontFamily: 'Georgia',
                         color: _deepForest,
                       ),
                     ),
@@ -3218,8 +3352,7 @@ class _HeroSection extends StatelessWidget {
             text: 'Good food grows\n',
             style: const TextStyle(
               color: _deepForest,
-              fontFamily: 'Georgia',
-              fontSize: 48,
+              fontSize: 42,
               height: 1.08,
               letterSpacing: -1.9,
               fontWeight: FontWeight.w500,
@@ -3416,7 +3549,7 @@ class _ExploreBenefitCard extends StatelessWidget {
             width: 42,
             height: 42,
             decoration: const BoxDecoration(
-              color: Color(0xFFE9EFE5),
+              color: _softGreen,
               shape: BoxShape.circle,
             ),
             child: Icon(icon, color: _forest),
@@ -3547,7 +3680,6 @@ class _SectionHeading extends StatelessWidget {
               title,
               style: const TextStyle(
                 color: _deepForest,
-                fontFamily: 'Georgia',
                 fontSize: 31,
                 fontWeight: FontWeight.w600,
               ),
@@ -3636,6 +3768,7 @@ class _ProduceCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final postedAtLabel = listing.postedAtLabel;
+    final isAvailable = (int.tryParse(listing.quantity.trim()) ?? 0) > 0;
     return Card(
       color: _paper,
       elevation: 0,
@@ -3670,13 +3803,13 @@ class _ProduceCard extends StatelessWidget {
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
-                        color: const Color(0xFFE8EFD9),
+                        color: _accent,
                         borderRadius: BorderRadius.circular(30),
                       ),
                       child: const Text(
                         'JUST POSTED',
                         style: TextStyle(
-                          color: _forest,
+                          color: _deepForest,
                           fontSize: 10,
                           letterSpacing: .7,
                           fontWeight: FontWeight.w800,
@@ -3732,9 +3865,7 @@ class _ProduceCard extends StatelessWidget {
                             onPressed: onToggleSaved,
                             icon: Icon(
                               isSaved ? Icons.favorite : Icons.favorite_border,
-                              color: isSaved
-                                  ? const Color(0xFFB95F4D)
-                                  : _forest,
+                              color: isSaved ? AppColors.error : _forest,
                               size: 20,
                             ),
                           ),
@@ -3769,8 +3900,11 @@ class _ProduceCard extends StatelessWidget {
                           const SizedBox(height: 5),
                           Text(
                             listing.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 17,
+                              height: 1.2,
                               fontWeight: FontWeight.w700,
                               color: _deepForest,
                             ),
@@ -3798,13 +3932,19 @@ class _ProduceCard extends StatelessWidget {
                           ),
                         ],
                       ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ],
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '${listing.quantity} ${listing.unit} available · ${listing.condition} · Available',
-                  style: const TextStyle(color: _muted, fontSize: 12),
+                  '${listing.quantity} ${listing.unit} · ${listing.condition} · ${isAvailable ? 'Available' : 'Sold out'}',
+                  style: TextStyle(
+                    color: isAvailable ? _forest : AppColors.error,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
                 if (postedAtLabel != null) ...[
                   const SizedBox(height: 6),
@@ -3843,7 +3983,7 @@ class _ProduceCard extends StatelessWidget {
                           else
                             CircleAvatar(
                               radius: 17,
-                              backgroundColor: const Color(0xFFE9EFE5),
+                              backgroundColor: _softGreen,
                               child: Text(
                                 listing.vendorInitials,
                                 style: const TextStyle(
@@ -4008,11 +4148,7 @@ class _ProducePhotoBanner extends StatelessWidget {
                 bottom: 16,
                 child: Row(
                   children: [
-                    Icon(
-                      Icons.eco_outlined,
-                      color: Color(0xFFDDEB78),
-                      size: 19,
-                    ),
+                    Icon(Icons.eco_outlined, color: _accent, size: 19),
                     SizedBox(width: 8),
                     Text(
                       'Fresh from local farms',
@@ -4040,7 +4176,7 @@ class _ImagePlaceholder extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      color: const Color(0xFFE9EFE5),
+      color: _softGreen,
       alignment: Alignment.center,
       child: Icon(icon, size: 52, color: _leaf),
     );
@@ -4109,7 +4245,6 @@ class _SectionHeadingText extends StatelessWidget {
           title,
           style: const TextStyle(
             color: _deepForest,
-            fontFamily: 'Georgia',
             fontSize: 29,
             fontWeight: FontWeight.w600,
           ),
@@ -4155,7 +4290,6 @@ class _VendorCallout extends StatelessWidget {
                       'Bring your local produce to nearby buyers.',
                       style: TextStyle(
                         color: _deepForest,
-                        fontFamily: 'Georgia',
                         fontSize: 30,
                         height: 1.25,
                         fontWeight: FontWeight.w600,
@@ -4230,7 +4364,7 @@ class _MarketplaceFooter extends StatelessWidget {
           constraints: const BoxConstraints(maxWidth: 1260),
           child: const Row(
             children: [
-              Icon(Icons.eco_outlined, color: Color(0xFFDDEB78), size: 26),
+              Icon(Icons.eco_outlined, color: _accent, size: 26),
               SizedBox(width: 10),
               Expanded(
                 child: Text(
@@ -4390,7 +4524,6 @@ class _ListingDetailsDialogState extends State<_ListingDetailsDialog> {
                       widget.listing.name,
                       style: const TextStyle(
                         color: _deepForest,
-                        fontFamily: 'Georgia',
                         fontSize: 27,
                         fontWeight: FontWeight.w600,
                       ),
@@ -5048,10 +5181,15 @@ class _ListingMediaGalleryState extends State<_ListingMediaGallery> {
 }
 
 class _VendorReportDraft {
-  const _VendorReportDraft({required this.reason, required this.details});
+  const _VendorReportDraft({
+    required this.reason,
+    required this.details,
+    required this.reportProduct,
+  });
 
   final String reason;
   final String details;
+  final bool reportProduct;
 }
 
 class _VendorReportDialog extends StatefulWidget {
@@ -5065,6 +5203,7 @@ class _VendorReportDialogState extends State<_VendorReportDialog> {
   final _formKey = GlobalKey<FormState>();
   final _detailsController = TextEditingController();
   String _reason = 'Suspected scam';
+  bool _reportProduct = true;
 
   @override
   void dispose() {
@@ -5074,14 +5213,34 @@ class _VendorReportDialogState extends State<_VendorReportDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Report this vendor'),
+    title: const Text('Report vendor or product'),
     content: Form(
       key: _formKey,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           const Text(
-            'This report is saved only on this device and will not be reviewed by a team.',
+            'Your report will be sent to the marketplace review team.',
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<bool>(
+            initialValue: _reportProduct,
+            decoration: const InputDecoration(
+              labelText: 'What are you reporting?',
+            ),
+            items: const [
+              DropdownMenuItem(
+                value: true,
+                child: Text('This product listing'),
+              ),
+              DropdownMenuItem(
+                value: false,
+                child: Text('This vendor account'),
+              ),
+            ],
+            onChanged: (value) {
+              if (value != null) setState(() => _reportProduct = value);
+            },
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
@@ -5123,6 +5282,7 @@ class _VendorReportDialogState extends State<_VendorReportDialog> {
           _VendorReportDraft(
             reason: _reason,
             details: _detailsController.text.trim(),
+            reportProduct: _reportProduct,
           ),
         ),
         child: const Text('Save report'),
@@ -5859,7 +6019,6 @@ class _NewListingDialogState extends State<_NewListingDialog> {
                             'Share your fresh produce',
                             style: TextStyle(
                               color: _deepForest,
-                              fontFamily: 'Georgia',
                               fontSize: 26,
                               fontWeight: FontWeight.w600,
                             ),
@@ -6419,7 +6578,6 @@ class _SignInDialogState extends State<_SignInDialog> {
                       : 'Sign in to Local Produce',
                   style: const TextStyle(
                     color: _deepForest,
-                    fontFamily: 'Georgia',
                     fontSize: 27,
                     fontWeight: FontWeight.w600,
                   ),
@@ -6791,7 +6949,7 @@ class _NotificationPage extends StatelessWidget {
                   child: ListTile(
                     contentPadding: const EdgeInsets.all(16),
                     leading: CircleAvatar(
-                      backgroundColor: const Color(0xFFE9EFE5),
+                      backgroundColor: _softGreen,
                       child: Icon(switch (notification.type) {
                         MarketplaceNotificationType.listing =>
                           Icons.eco_outlined,
@@ -7617,13 +7775,18 @@ class _VendorDashboardContent extends StatelessWidget {
       (total, listing) => total + (int.tryParse(listing.quantity.trim()) ?? 0),
     );
     return ListView(
-      padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 28),
       children: [
-        if (companyName != null && companyName.trim().isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 16),
-            child: Text(companyName, style: const TextStyle(color: _muted)),
-          ),
+        Text(
+          'Vendor dashboard',
+          style: Theme.of(context).textTheme.titleLarge
+              ?.copyWith(color: _deepForest, fontSize: 24),
+        ),
+        if (companyName != null && companyName.trim().isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Text(companyName, style: const TextStyle(color: _muted)),
+        ],
+        const SizedBox(height: 18),
         Wrap(
           spacing: 10,
           runSpacing: 10,
@@ -7641,35 +7804,33 @@ class _VendorDashboardContent extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 20),
-        Card(
-          color: const Color(0xFFE9EFE5),
-          elevation: 0,
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Row(
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final gap = 12.0;
+            final cardWidth = (constraints.maxWidth - gap) / 2;
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
               children: [
-                const Icon(Icons.inventory_2_outlined, color: _forest),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    'Units in stock',
-                    style: const TextStyle(
-                      color: _deepForest,
-                      fontWeight: FontWeight.w700,
-                    ),
+                SizedBox(
+                  width: cardWidth,
+                  child: _VendorStatCard(
+                    icon: Icons.inventory_2_outlined,
+                    label: 'Units in stock',
+                    value: '$unitsInStock',
                   ),
                 ),
-                Text(
-                  '$unitsInStock',
-                  style: const TextStyle(
-                    color: _deepForest,
-                    fontSize: 20,
-                    fontWeight: FontWeight.w800,
+                SizedBox(
+                  width: cardWidth,
+                  child: _VendorStatCard(
+                    icon: Icons.storefront_outlined,
+                    label: 'Your listings',
+                    value: '${ownListings.length}',
                   ),
                 ),
               ],
-            ),
-          ),
+            );
+          },
         ),
         const SizedBox(height: 12),
         Row(
@@ -7721,15 +7882,21 @@ class _VendorDashboardContent extends StatelessWidget {
         else
           ...ownListings.map(
             (listing) => Card(
-              color: _paper,
-              elevation: 0,
               margin: const EdgeInsets.only(bottom: 10),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: const BorderSide(color: _line),
-              ),
               child: ListTile(
-                leading: const Icon(Icons.eco_outlined, color: _forest),
+                contentPadding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+                leading: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: SizedBox(
+                    width: 52,
+                    height: 52,
+                    child: _ProduceImage(
+                      url: listing.imageUrl,
+                      bytes: listing.imageBytes,
+                      fallbackIcon: Icons.eco_outlined,
+                    ),
+                  ),
+                ),
                 title: Text(listing.name),
                 subtitle: Text(
                   '${listing.quantity} ${listing.unit} · ${listing.priceLabel}/${listing.unit}',
@@ -7769,6 +7936,52 @@ class _VendorDashboardContent extends StatelessWidget {
   }
 }
 
+class _VendorStatCard extends StatelessWidget {
+  const _VendorStatCard({
+    required this.icon,
+    required this.label,
+    required this.value,
+  });
+
+  final IconData icon;
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      color: _softGreen,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          children: [
+            Icon(icon, color: _forest),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    value,
+                    style: Theme.of(context).textTheme.titleLarge
+                        ?.copyWith(color: _deepForest, fontSize: 20),
+                  ),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: _muted, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _WelcomeBenefit extends StatelessWidget {
   const _WelcomeBenefit({
     required this.icon,
@@ -7796,7 +8009,7 @@ class _WelcomeBenefit extends StatelessWidget {
             width: 38,
             height: 38,
             decoration: const BoxDecoration(
-              color: Color(0xFFE9EFE5),
+              color: _softGreen,
               shape: BoxShape.circle,
             ),
             child: Icon(icon, color: _forest, size: 20),
@@ -7855,7 +8068,7 @@ class _WelcomeGuideStep extends StatelessWidget {
             height: 24,
             alignment: Alignment.center,
             decoration: const BoxDecoration(
-              color: Color(0xFFE9EFE5),
+              color: _softGreen,
               shape: BoxShape.circle,
             ),
             child: Text(
@@ -7902,11 +8115,13 @@ class _GuestAccessPage extends StatelessWidget {
   const _GuestAccessPage({
     required this.onCreateAccount,
     required this.onSignIn,
+    required this.onAdminLogin,
     required this.onBrowseAsGuest,
   });
 
   final VoidCallback onCreateAccount;
   final VoidCallback onSignIn;
+  final VoidCallback onAdminLogin;
   final VoidCallback onBrowseAsGuest;
 
   @override
@@ -7930,9 +8145,9 @@ class _GuestAccessPage extends StatelessWidget {
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
                 colors: [
-                  Color(0x66F7F5EE),
-                  Color(0x44F7F5EE),
-                  Color(0x22F7F5EE),
+                  Color(0x66F8FAF9),
+                  Color(0x44F8FAF9),
+                  Color(0x22F8FAF9),
                 ],
               ),
             ),
@@ -8080,6 +8295,12 @@ class _GuestAccessPage extends StatelessWidget {
                                             child: const Text('Sign in'),
                                           ),
                                         ),
+                                        TextButton(
+                                          onPressed: onAdminLogin,
+                                          child: const Text(
+                                            'Administrator sign in',
+                                          ),
+                                        ),
                                         const SizedBox(height: 16),
                                         Container(
                                           width: double.infinity,
@@ -8147,7 +8368,7 @@ class _GuestAccessPage extends StatelessWidget {
                                       ),
                                       child: const Icon(
                                         Icons.eco_outlined,
-                                        color: Color(0xFFDDEB78),
+                                        color: _accent,
                                         size: 48,
                                       ),
                                     ),
@@ -8687,7 +8908,6 @@ class _ProfilePage extends StatelessWidget {
                         : 'Buyer account',
                     style: TextStyle(
                       color: _deepForest,
-                      fontFamily: 'Georgia',
                       fontSize: 24,
                       fontWeight: FontWeight.w600,
                     ),
@@ -8876,15 +9096,20 @@ class _ProfilePage extends StatelessWidget {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              vendorVerificationStatus == 'pending'
-                                  ? 'Request saved on this device. This is not official verification.'
-                                  : 'Not verified. A local-only request cannot be reviewed by an admin.',
+                              switch (vendorVerificationStatus) {
+                                'pending' => 'Your vendor application is pending admin review.',
+                                'approved' => 'Your vendor account is approved and can publish listings.',
+                                'rejected' =>
+                                  'Your application was rejected: ${account?.vendorRejectionReason ?? 'Contact marketplace support for details.'}',
+                                _ => 'Your vendor application status is not available.',
+                              },
                               style: const TextStyle(
                                 color: _muted,
                                 fontSize: 12,
                               ),
                             ),
-                            if (vendorVerificationStatus != 'pending') ...[
+                            if (vendorVerificationStatus ==
+                                'not_requested') ...[
                               const SizedBox(height: 8),
                               OutlinedButton.icon(
                                 onPressed: onRequestVendorVerification,

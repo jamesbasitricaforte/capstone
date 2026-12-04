@@ -32,7 +32,9 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     _listingSubscription = _listingService.watchListings().listen(
       (snapshot) {
         for (final change in snapshot.docChanges) {
-          if (change.type == DocumentChangeType.removed) {
+          final data = change.doc.data();
+          if (change.type == DocumentChangeType.removed ||
+              data?['moderation_status'] == 'removed') {
             _listingRemovals.add(change.doc.id);
           } else {
             unawaited(_publishListing(change.doc));
@@ -92,10 +94,16 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
       final account = document.exists
           ? _accountFromData(refreshedUser, document.data()!)
           : _accountFromData(refreshedUser, const {'role': 'Buyer'});
+      if (account.accountStatus == 'suspended') {
+        await signOut();
+        return null;
+      }
       if (!document.exists) {
         await _userDocument(refreshedUser).set(_accountData(account));
       }
-      if (account.role == 'Vendor' && account.emailVerified) {
+      if (account.role == 'Vendor' &&
+          account.emailVerified &&
+          account.vendorApprovalStatus == 'approved') {
         await _writeVendorPublicProfile(account);
       }
       super.setAuthenticatedAccount(account);
@@ -138,6 +146,13 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         );
       }
       final account = _accountFromData(refreshedUser, document.data()!);
+      if (account.accountStatus == 'suspended') {
+        await signOut();
+        throw const MarketplaceApiException(
+          'This account is suspended. Contact marketplace support.',
+          statusCode: 403,
+        );
+      }
       if (account.role != credentials.role) {
         await signOut();
         throw MarketplaceApiException(
@@ -178,6 +193,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
 
       final account = _accountFromCredentials(user, credentials);
       await _userDocument(user).set(_accountData(account));
+      await user.sendEmailVerification();
       super.setAuthenticatedAccount(account);
       return account;
     } on FirebaseAuthException catch (error) {
@@ -192,7 +208,17 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
 
   @override
   Future<void> sendEmailVerification() async {
-    return;
+    final user = _auth.currentUser;
+    if (user == null) {
+      throw const MarketplaceApiException(
+        'Sign in before requesting an email verification link.',
+      );
+    }
+    try {
+      await user.sendEmailVerification();
+    } on FirebaseAuthException catch (error) {
+      throw MarketplaceApiException(_authErrorMessage(error));
+    }
   }
 
   @override
@@ -481,12 +507,76 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         ? _auth.currentUser?.email ?? vendorId
         : vendorId;
     final localTrust = await super.loadVendorTrust(statusKey);
+    var verificationStatus = localTrust.verificationStatus;
+    final currentUser = _auth.currentUser;
+    if (currentUser != null &&
+        (currentUser.uid == normalizedVendorId ||
+            currentUser.email?.toLowerCase() ==
+                normalizedVendorId.toLowerCase())) {
+      final profile = await _userDocument(currentUser).get();
+      if (profile.data()?['role'] == 'Vendor') {
+        verificationStatus =
+            profile.data()?['vendor_approval_status'] as String? ?? 'approved';
+      }
+    }
     return VendorTrustSummary(
-      verificationStatus: localTrust.verificationStatus,
+      verificationStatus: verificationStatus,
       averageRating: reviews.isEmpty ? 0 : totalRating / reviews.length,
       reviewCount: reviews.length,
       reviews: List.unmodifiable(reviews),
     );
+  }
+
+  @override
+  Future<void> requestVendorVerification() async {
+    final vendor = await _requireCommerceAccount('Vendor');
+    if (vendor.vendorApprovalStatus == 'pending') return;
+    if (vendor.vendorApprovalStatus == 'rejected') {
+      throw const MarketplaceApiException(
+        'Your application was rejected. Contact marketplace support to reapply.',
+      );
+    }
+    throw const MarketplaceApiException(
+      'Vendor applications are submitted when the vendor account is created.',
+    );
+  }
+
+  @override
+  Future<void> reportVendor({
+    required String vendorId,
+    required String reason,
+    required String details,
+    String? listingId,
+  }) async {
+    final reporter = await _requireMessagingAccount();
+    final trimmedReason = reason.trim();
+    final trimmedDetails = details.trim();
+    final normalizedListingId = listingId?.trim();
+    if (vendorId.trim().isEmpty ||
+        trimmedReason.isEmpty ||
+        trimmedReason.length > 120 ||
+        trimmedDetails.length > 2000 ||
+        (normalizedListingId != null && normalizedListingId.isEmpty)) {
+      throw const MarketplaceApiException(
+        'Enter a report reason and keep details within 2,000 characters.',
+      );
+    }
+    try {
+      await _firestore.collection('marketplace_reports').add({
+        'reporter_uid': reporter.id,
+        'reporter_email': _auth.currentUser?.email ?? reporter.email,
+        'target_type': normalizedListingId == null ? 'user' : 'listing',
+        'target_id': normalizedListingId ?? vendorId.trim(),
+        'reason': trimmedReason,
+        'details': trimmedDetails,
+        'status': 'pending',
+        'created_at': FieldValue.serverTimestamp(),
+      });
+    } on FirebaseException catch (error) {
+      throw MarketplaceApiException(
+        'Could not submit the report: ${error.message ?? error.code}',
+      );
+    }
   }
 
   @override
@@ -1967,6 +2057,12 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
       );
     }
     final account = _accountFromData(user, profile.data()!);
+    if (account.accountStatus == 'suspended') {
+      throw const MarketplaceApiException(
+        'This account is suspended. Contact marketplace support.',
+        statusCode: 403,
+      );
+    }
     if (role == 'Buyer') {
       if (account.role != 'Buyer' && account.role != 'Vendor') {
         throw MarketplaceApiException(
@@ -1979,6 +2075,12 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     if (account.role != role) {
       throw MarketplaceApiException(
         'Only $role accounts can use this feature.',
+        statusCode: 403,
+      );
+    }
+    if (role == 'Vendor' && account.vendorApprovalStatus != 'approved') {
+      throw const MarketplaceApiException(
+        'Vendor approval is required before using this feature.',
         statusCode: 403,
       );
     }
@@ -2341,7 +2443,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
       id: user.uid,
       role: role as String,
       email: user.email ?? data['email'] as String? ?? '',
-      emailVerified: true,
+      emailVerified: user.emailVerified,
       fullName: data['full_name'] as String?,
       companyName: data['company_name'] as String?,
       companyDescription: data['company_description'] as String?,
@@ -2356,6 +2458,10 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
       profilePhotoBytes: _profilePhotoBytesFromValue(
         data['profile_photo_bytes'],
       ),
+      vendorApprovalStatus:
+          data['vendor_approval_status'] as String? ?? 'approved',
+      vendorRejectionReason: data['vendor_rejection_reason'] as String?,
+      accountStatus: data['account_status'] as String? ?? 'active',
     );
   }
 
@@ -2366,7 +2472,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     id: user.uid,
     role: credentials.role,
     email: user.email ?? credentials.email,
-    emailVerified: true,
+    emailVerified: user.emailVerified,
     fullName: credentials.fullName,
     companyName: credentials.companyName,
     companyDescription: credentials.companyDescription,
@@ -2377,6 +2483,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     businessType: credentials.businessType,
     latitude: credentials.latitude,
     longitude: credentials.longitude,
+    vendorApprovalStatus: credentials.role == 'Vendor' ? 'pending' : 'approved',
   );
 
   Map<String, dynamic> _accountData(MarketplaceAccount account) => {
@@ -2394,6 +2501,8 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     'longitude': account.longitude,
     'profile_photo_url': account.profilePhotoUrl,
     'created_at': FieldValue.serverTimestamp(),
+    if (account.role == 'Vendor')
+      'vendor_approval_status': account.vendorApprovalStatus,
   };
 
   String _authErrorMessage(FirebaseAuthException error) => switch (error.code) {

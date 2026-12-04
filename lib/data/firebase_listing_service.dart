@@ -74,7 +74,10 @@ class FirebaseListingService {
     final snapshot = await _listings
         .orderBy('posted_at', descending: true)
         .get();
-    return Future.wait(snapshot.docs.map(listingFromDocument));
+    final visibleDocuments = snapshot.docs.where(
+      (document) => document.data()['moderation_status'] != 'removed',
+    );
+    return Future.wait(visibleDocuments.map(listingFromDocument));
   }
 
   Future<List<ProduceListing>> loadPublicListings() async => loadListings();
@@ -223,8 +226,18 @@ class FirebaseListingService {
   Future<User> _requireVendor() async {
     final user = _requireUser();
     final profile = await _db.collection('users').doc(user.uid).get();
-    if (profile.data()?['role'] != 'Vendor') {
+    final data = profile.data();
+    if (data?['role'] != 'Vendor') {
       throw StateError('Only vendor accounts can manage listings.');
+    }
+    if (data?['account_status'] == 'suspended') {
+      throw StateError('This vendor account is suspended.');
+    }
+    if ((data?['vendor_approval_status'] as String? ?? 'approved') !=
+        'approved') {
+      throw StateError(
+        'Vendor approval is required before publishing product listings.',
+      );
     }
     return user;
   }

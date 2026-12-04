@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../theme/app_theme.dart';
+
 class ProfilePhotoAvatar extends StatelessWidget {
   const ProfilePhotoAvatar({
     super.key,
@@ -28,7 +30,7 @@ class ProfilePhotoAvatar extends StatelessWidget {
     }
     return CircleAvatar(
       radius: radius,
-      backgroundColor: const Color(0xFFE9EFE5),
+      backgroundColor: AppColors.secondary,
       child: image == null
           ? _placeholder()
           : ClipOval(
@@ -46,16 +48,12 @@ class ProfilePhotoAvatar extends StatelessWidget {
   Widget _placeholder() {
     final text = placeholderText;
     if (text == null) {
-      return Icon(
-        placeholderIcon,
-        color: const Color(0xFF245A40),
-        size: radius,
-      );
+      return Icon(placeholderIcon, color: AppColors.primary, size: radius);
     }
     return Text(
       text,
       style: TextStyle(
-        color: const Color(0xFF245A40),
+        color: AppColors.primary,
         fontSize: radius * 0.57,
         fontWeight: FontWeight.w700,
       ),

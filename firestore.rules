@@ -5,18 +5,42 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isAdmin() {
+      return signedIn()
+        && request.auth.token.email == 'jamesbasitricaforte@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function hasActiveAccount(userId) {
+      let userPath = /databases/$(database)/documents/users/$(userId);
+      return exists(userPath)
+        && (
+          !get(userPath).data.keys().hasAny(['account_status'])
+          || get(userPath).data.account_status == 'active'
+        );
+    }
+
     function isVendor(userId) {
       return signedIn()
         && request.auth.uid == userId
-        && exists(/databases/$(database)/documents/users/$(userId))
+        && hasActiveAccount(userId)
         && get(/databases/$(database)/documents/users/$(userId)).data.role
           == 'Vendor';
+    }
+
+    function isApprovedVendor(userId) {
+      let userPath = /databases/$(database)/documents/users/$(userId);
+      return isVendor(userId)
+        && (
+          !get(userPath).data.keys().hasAny(['vendor_approval_status'])
+          || get(userPath).data.vendor_approval_status == 'approved'
+        );
     }
 
     function isPurchaser(userId) {
       return signedIn()
         && request.auth.uid == userId
-        && exists(/databases/$(database)/documents/users/$(userId))
+        && hasActiveAccount(userId)
         && get(/databases/$(database)/documents/users/$(userId)).data.role
           in ['Buyer', 'Vendor'];
     }
@@ -143,7 +167,12 @@ service cloud.firestore {
           'created_at',
           'updated_at',
           'just_posted',
-          'last_inventory_transaction_id'
+          'last_inventory_transaction_id',
+          'moderation_status',
+          'moderation_reason',
+          'moderated_at',
+          'moderated_by',
+          'status_before_moderation'
         ])
         && data.id == listingId
         && data.owner_uid == ownerId
@@ -181,7 +210,27 @@ service cloud.firestore {
         && data.image_urls.size() <= 1
         && data.video_urls.size() <= 10
         && validOptionalListingImage(data)
-        && validOptionalCoordinates(data);
+        && validOptionalCoordinates(data)
+        && (
+          !data.keys().hasAny(['moderation_status'])
+          || data.moderation_status in ['approved', 'removed']
+        )
+        && (
+          !data.keys().hasAny(['moderation_reason'])
+          || data.moderation_reason is string
+        )
+        && (
+          !data.keys().hasAny(['moderated_at'])
+          || data.moderated_at is timestamp
+        )
+        && (
+          !data.keys().hasAny(['moderated_by'])
+          || data.moderated_by is string
+        )
+        && (
+          !data.keys().hasAny(['status_before_moderation'])
+          || data.status_before_moderation in ['active', 'sold_out']
+        );
     }
 
     function validBuyerInventoryChange(listingId) {
@@ -480,7 +529,73 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow read: if signedIn() && request.auth.uid == userId;
+      function validAdminVendorReview() {
+        return isAdmin()
+          && request.auth.uid != userId
+          && resource.data.role == 'Vendor'
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.email == resource.data.email
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'vendor_approval_status',
+            'vendor_rejection_reason',
+            'vendor_reviewed_at',
+            'vendor_reviewed_by'
+          ])
+          && request.resource.data.keys().hasAll([
+            'vendor_approval_status',
+            'vendor_reviewed_at',
+            'vendor_reviewed_by'
+          ])
+          && resource.data.vendor_approval_status == 'pending'
+          && request.resource.data.vendor_approval_status in [
+            'approved',
+            'rejected'
+          ]
+          && request.resource.data.vendor_reviewed_at == request.time
+          && request.resource.data.vendor_reviewed_by == request.auth.uid
+          && (
+            (
+              request.resource.data.vendor_approval_status == 'approved'
+              && !request.resource.data.keys().hasAny([
+                'vendor_rejection_reason'
+              ])
+            )
+            || (
+              request.resource.data.vendor_approval_status == 'rejected'
+              && request.resource.data.vendor_rejection_reason is string
+              && request.resource.data.vendor_rejection_reason.size() > 0
+              && request.resource.data.vendor_rejection_reason.size() <= 1000
+            )
+          );
+      }
+
+      function validAdminAccountStatusChange() {
+        return isAdmin()
+          && request.auth.uid != userId
+          && resource.data.role in ['Buyer', 'Vendor']
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.email == resource.data.email
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'account_status',
+            'account_status_reason',
+            'account_status_updated_at',
+            'account_status_updated_by'
+          ])
+          && request.resource.data.keys().hasAll([
+            'account_status',
+            'account_status_reason',
+            'account_status_updated_at',
+            'account_status_updated_by'
+          ])
+          && request.resource.data.account_status in ['active', 'suspended']
+          && request.resource.data.account_status_reason is string
+          && request.resource.data.account_status_reason.size() > 0
+          && request.resource.data.account_status_reason.size() <= 1000
+          && request.resource.data.account_status_updated_at == request.time
+          && request.resource.data.account_status_updated_by == request.auth.uid;
+      }
+
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == userId);
       allow create: if signedIn()
         && request.auth.uid == userId
         && request.resource.data.keys().hasAll([
@@ -497,7 +612,8 @@ service cloud.firestore {
           'latitude',
           'longitude',
           'profile_photo_url',
-          'created_at'
+          'created_at',
+          'vendor_approval_status'
         ])
         && request.resource.data.keys().hasOnly([
           'role',
@@ -513,9 +629,20 @@ service cloud.firestore {
           'latitude',
           'longitude',
           'profile_photo_url',
-          'created_at'
+          'created_at',
+          'vendor_approval_status'
         ])
         && request.resource.data.role in ['Buyer', 'Vendor']
+        && (
+          (
+            request.resource.data.role == 'Buyer'
+            && !request.resource.data.keys().hasAny(['vendor_approval_status'])
+          )
+          || (
+            request.resource.data.role == 'Vendor'
+            && request.resource.data.vendor_approval_status == 'pending'
+          )
+        )
         && request.resource.data.email == request.auth.token.email
         && request.resource.data.created_at is timestamp
         && (
@@ -530,47 +657,51 @@ service cloud.firestore {
           || validHttpsUrl(request.resource.data.profile_photo_url)
         )
         && validOptionalCoordinates(request.resource.data);
-      allow update: if signedIn()
-        && request.auth.uid == userId
-        && request.resource.data.role == resource.data.role
-        && request.resource.data.email == resource.data.email
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'full_name',
-          'company_name',
-          'company_description',
-          'address_line_1',
-          'zip_code',
-          'phone',
-          'tax_id',
-          'business_type',
-          'latitude',
-          'longitude',
-          'profile_photo_url',
-          'profile_photo_bytes',
-          'notifications_read_at',
-          'updated_at'
-        ])
-        && (
-          request.resource.data.profile_photo_url == null
-          || validHttpsUrl(request.resource.data.profile_photo_url)
-        )
-        && (
-          !request.resource.data.keys().hasAny(['profile_photo_bytes'])
-          || request.resource.data.profile_photo_bytes == null
-          || (
-            request.resource.data.profile_photo_bytes is bytes
-            && request.resource.data.profile_photo_bytes.size() <= 716800
+      allow update: if validAdminVendorReview()
+        || validAdminAccountStatusChange()
+        || (
+          signedIn()
+          && request.auth.uid == userId
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.email == resource.data.email
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'full_name',
+            'company_name',
+            'company_description',
+            'address_line_1',
+            'zip_code',
+            'phone',
+            'tax_id',
+            'business_type',
+            'latitude',
+            'longitude',
+            'profile_photo_url',
+            'profile_photo_bytes',
+            'notifications_read_at',
+            'updated_at'
+          ])
+          && (
+            request.resource.data.profile_photo_url == null
+            || validHttpsUrl(request.resource.data.profile_photo_url)
           )
-        )
-        && validOptionalCoordinates(request.resource.data)
-        && (
-          !request.resource.data.keys().hasAny(['updated_at'])
-          || request.resource.data.updated_at is timestamp
-        )
-        && (
-          !request.resource.data.diff(resource.data).affectedKeys()
-            .hasAny(['notifications_read_at'])
-          || request.resource.data.notifications_read_at == request.time
+          && (
+            !request.resource.data.keys().hasAny(['profile_photo_bytes'])
+            || request.resource.data.profile_photo_bytes == null
+            || (
+              request.resource.data.profile_photo_bytes is bytes
+              && request.resource.data.profile_photo_bytes.size() <= 716800
+            )
+          )
+          && validOptionalCoordinates(request.resource.data)
+          && (
+            !request.resource.data.keys().hasAny(['updated_at'])
+            || request.resource.data.updated_at is timestamp
+          )
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['notifications_read_at'])
+            || request.resource.data.notifications_read_at == request.time
+          )
         );
       allow delete: if false;
 
@@ -607,45 +738,111 @@ service cloud.firestore {
           ])
           && validCartItem();
       }
+
+      match /notifications/{notificationId} {
+        allow read: if signedIn() && request.auth.uid == userId;
+        allow create: if isAdmin()
+          && request.resource.data.keys().hasAll([
+            'type',
+            'title',
+            'message',
+            'created_at'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'type',
+            'title',
+            'message',
+            'created_at'
+          ])
+          && request.resource.data.type == 'vendor_application'
+          && request.resource.data.title is string
+          && request.resource.data.message is string
+          && request.resource.data.created_at == request.time;
+        allow update, delete: if false;
+      }
     }
 
     match /listings/{listingId} {
+      function validAdminModeration() {
+        let changed = request.resource.data.diff(resource.data).affectedKeys();
+        return isAdmin()
+          && changed.hasOnly([
+            'moderation_status',
+            'moderation_reason',
+            'moderated_at',
+            'moderated_by',
+            'status_before_moderation'
+          ])
+          && request.resource.data.moderation_status in [
+            'approved',
+            'removed'
+          ]
+          && request.resource.data.moderated_at == request.time
+          && request.resource.data.moderated_by == request.auth.uid
+          && (
+            (
+              request.resource.data.moderation_status == 'removed'
+              && request.resource.data.moderation_reason is string
+              && request.resource.data.moderation_reason.size() > 0
+              && request.resource.data.moderation_reason.size() <= 1000
+              && request.resource.data.status_before_moderation
+                == resource.data.status
+            )
+            || (
+              request.resource.data.moderation_status == 'approved'
+              && resource.data.moderation_status == 'removed'
+              && !request.resource.data.keys().hasAny([
+                'moderation_reason',
+                'status_before_moderation'
+              ])
+            )
+          );
+      }
+
       allow read: if true;
-      allow create: if isVendor(request.auth.uid)
+      allow create: if isApprovedVendor(request.auth.uid)
         && validListing(request.resource.data, listingId, request.auth.uid)
+        && !request.resource.data.keys().hasAny([
+          'moderation_status',
+          'moderation_reason',
+          'moderated_at',
+          'moderated_by',
+          'status_before_moderation'
+        ])
         && !request.resource.data.keys().hasAny(['owner_email'])
         && validListingMedia(request.resource.data);
-      allow update: if (
-        isVendor(request.auth.uid)
-        && resource.data.owner_uid == request.auth.uid
-        && resource.data.vendor_uid == request.auth.uid
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'price',
-          'quantity',
-          'availability',
-          'status',
-          'name',
-          'category',
-          'description',
-          'image_url',
-          'image_urls',
-          'image_bytes',
-          'image_chunk_count',
-          'image_size_bytes',
-          'just_posted',
-          'posted_at',
-          'updated_at',
-          'last_inventory_transaction_id'
-        ])
-        && validListing(request.resource.data, listingId, request.auth.uid)
-        && (
-          validListingMedia(request.resource.data)
-          || (
-            request.resource.data.image_url == resource.data.image_url
-            && request.resource.data.image_urls == resource.data.image_urls
+      allow update: if validAdminModeration()
+        || (
+          isApprovedVendor(request.auth.uid)
+          && resource.data.owner_uid == request.auth.uid
+          && resource.data.vendor_uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'price',
+            'quantity',
+            'availability',
+            'status',
+            'name',
+            'category',
+            'description',
+            'image_url',
+            'image_urls',
+            'image_bytes',
+            'image_chunk_count',
+            'image_size_bytes',
+            'just_posted',
+            'posted_at',
+            'updated_at',
+            'last_inventory_transaction_id'
+          ])
+          && validListing(request.resource.data, listingId, request.auth.uid)
+          && (
+            validListingMedia(request.resource.data)
+            || (
+              request.resource.data.image_url == resource.data.image_url
+              && request.resource.data.image_urls == resource.data.image_urls
+            )
           )
-        )
-      ) || validBuyerInventoryChange(listingId)
+        ) || validBuyerInventoryChange(listingId)
         || validBuyerReservationRestock(listingId);
       allow delete: if isVendor(request.auth.uid)
         && resource.data.owner_uid == request.auth.uid
@@ -677,14 +874,14 @@ service cloud.firestore {
     }
 
     match /marketplace_transactions/{transactionId} {
-      allow read: if signedIn()
+      allow read: if isAdmin() || (signedIn()
         && (
           resource.data.buyer_uid == request.auth.uid
           || resource.data.vendor_uid == request.auth.uid
-        );
+        ));
       allow create: if validMarketplaceTransaction(transactionId);
       allow update: if (
-          isVendor(resource.data.vendor_uid)
+          isApprovedVendor(resource.data.vendor_uid)
           && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['status'])
           && (
@@ -701,7 +898,7 @@ service cloud.firestore {
           )
         )
         || (
-          isVendor(resource.data.vendor_uid)
+          isApprovedVendor(resource.data.vendor_uid)
           && resource.data.kind == 'order'
           && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['vendor_hidden'])
@@ -1164,6 +1361,178 @@ service cloud.firestore {
         && validOptionalCoordinates(request.resource.data)
         && request.resource.data.updated_at is timestamp;
       allow delete: if isVendor(vendorId);
+    }
+
+    match /marketplace_reports/{reportId} {
+      function validAdminReviewUpdate() {
+        let changed = request.resource.data.diff(resource.data).affectedKeys();
+        return isAdmin()
+          && changed.hasOnly([
+            'status',
+            'admin_remark',
+            'reviewed_at',
+            'reviewed_by',
+            'updated_at'
+          ])
+          && request.resource.data.keys().hasAll([
+            'status',
+            'admin_remark',
+            'reviewed_at',
+            'reviewed_by',
+            'updated_at'
+          ])
+          && request.resource.data.status
+            in ['pending', 'under_review', 'resolved', 'rejected']
+          && request.resource.data.admin_remark is string
+          && request.resource.data.admin_remark.size() <= 2000
+          && (
+            !(
+              request.resource.data.status in ['resolved', 'rejected']
+            )
+            || request.resource.data.admin_remark.size() > 0
+          )
+          && request.resource.data.reviewed_at == request.time
+          && request.resource.data.updated_at == request.time
+          && request.resource.data.reviewed_by == request.auth.uid;
+      }
+
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.reporter_uid == request.auth.uid);
+      allow create: if isPurchaser(request.auth.uid)
+        && request.resource.data.keys().hasAll([
+          'reporter_uid',
+          'reporter_email',
+          'target_type',
+          'target_id',
+          'reason',
+          'details',
+          'status',
+          'created_at'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'reporter_uid',
+          'reporter_email',
+          'target_type',
+          'target_id',
+          'reason',
+          'details',
+          'status',
+          'created_at'
+        ])
+        && request.resource.data.reporter_uid == request.auth.uid
+        && request.resource.data.reporter_email == request.auth.token.email
+        && request.resource.data.target_type in ['user', 'listing']
+        && request.resource.data.target_id is string
+        && request.resource.data.target_id.size() > 0
+        && request.resource.data.reason is string
+        && request.resource.data.reason.size() > 0
+        && request.resource.data.reason.size() <= 120
+        && request.resource.data.details is string
+        && request.resource.data.details.size() <= 2000
+        && request.resource.data.status == 'pending'
+        && request.resource.data.created_at == request.time;
+      allow update: if validAdminReviewUpdate();
+      allow delete: if false;
+
+      match /history/{entryId} {
+        allow read: if isAdmin();
+        allow create: if isAdmin()
+          && request.resource.data.keys().hasAll([
+            'admin_uid',
+            'admin_email',
+            'previous_status',
+            'new_status',
+            'remark',
+            'action',
+            'created_at'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'admin_uid',
+            'admin_email',
+            'admin_name',
+            'previous_status',
+            'new_status',
+            'remark',
+            'action',
+            'created_at'
+          ])
+          && request.resource.data.admin_uid == request.auth.uid
+          && request.resource.data.admin_email == request.auth.token.email
+          && (
+            request.resource.data.previous_status
+              == get(
+                /databases/$(database)/documents/marketplace_reports/$(reportId)
+              ).data.status
+            || (
+              !get(
+                /databases/$(database)/documents/marketplace_reports/$(reportId)
+              ).data.keys().hasAny(['status'])
+              && request.resource.data.previous_status == 'pending'
+            )
+          )
+          && request.resource.data.new_status
+            == getAfter(
+              /databases/$(database)/documents/marketplace_reports/$(reportId)
+            ).data.status
+          && request.resource.data.new_status
+            in ['pending', 'under_review', 'resolved', 'rejected']
+          && request.resource.data.remark is string
+          && request.resource.data.remark.size() <= 2000
+          && request.resource.data.action == 'report_status_changed'
+          && request.resource.data.created_at == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    match /admin_notifications/{notificationId} {
+      allow read: if isAdmin();
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'read',
+          'read_at'
+        ])
+        && request.resource.data.read == true
+        && request.resource.data.read_at == request.time;
+      allow create, delete: if false;
+    }
+
+    match /admin_activity_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasAll([
+          'admin_uid',
+          'admin_email',
+          'admin_name',
+          'action',
+          'target_type',
+          'target_id',
+          'description',
+          'created_at'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'admin_uid',
+          'admin_email',
+          'admin_name',
+          'action',
+          'target_type',
+          'target_id',
+          'description',
+          'created_at'
+        ])
+        && request.resource.data.admin_uid == request.auth.uid
+        && request.resource.data.admin_email == request.auth.token.email
+        && request.resource.data.action is string
+        && request.resource.data.action.size() > 0
+        && request.resource.data.action.size() <= 80
+        && request.resource.data.target_type in ['user', 'listing', 'report']
+        && request.resource.data.target_id is string
+        && request.resource.data.target_id.size() > 0
+        && request.resource.data.target_id.size() <= 128
+        && request.resource.data.description is string
+        && request.resource.data.description.size() > 0
+        && request.resource.data.description.size() <= 2000
+        && request.resource.data.created_at == request.time;
+      allow update, delete: if false;
     }
   }
 }

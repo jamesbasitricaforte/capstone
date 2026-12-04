@@ -30,6 +30,9 @@ class MarketplaceAccount {
     this.longitude,
     this.profilePhotoUrl,
     this.profilePhotoBytes,
+    this.vendorApprovalStatus = 'approved',
+    this.vendorRejectionReason,
+    this.accountStatus = 'active',
   });
 
   final String id;
@@ -48,11 +51,17 @@ class MarketplaceAccount {
   final double? longitude;
   final String? profilePhotoUrl;
   final Uint8List? profilePhotoBytes;
+  final String vendorApprovalStatus;
+  final String? vendorRejectionReason;
+  final String accountStatus;
 
   MarketplaceAccount copyWith({
     String? profilePhotoUrl,
     Uint8List? profilePhotoBytes,
     bool? emailVerified,
+    String? vendorApprovalStatus,
+    String? vendorRejectionReason,
+    String? accountStatus,
   }) => MarketplaceAccount(
     id: id,
     role: role,
@@ -70,6 +79,10 @@ class MarketplaceAccount {
     longitude: longitude,
     profilePhotoUrl: profilePhotoUrl ?? this.profilePhotoUrl,
     profilePhotoBytes: profilePhotoBytes ?? this.profilePhotoBytes,
+    vendorApprovalStatus: vendorApprovalStatus ?? this.vendorApprovalStatus,
+    vendorRejectionReason:
+        vendorRejectionReason ?? this.vendorRejectionReason,
+    accountStatus: accountStatus ?? this.accountStatus,
   );
 }
 
@@ -177,6 +190,7 @@ abstract interface class MarketplaceRepository implements ReverseGeocoder {
     required String vendorId,
     required String reason,
     required String details,
+    String? listingId,
   });
   Future<void> reviewVendor({
     required String vendorId,
@@ -668,12 +682,16 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
     required String vendorId,
     required String reason,
     required String details,
+    String? listingId,
   }) async {
-    _requireBuyer();
-    if (vendorId.trim().isEmpty || reason.trim().isEmpty) {
+    _requirePurchaser();
+    if (vendorId.trim().isEmpty ||
+        reason.trim().isEmpty ||
+        (listingId != null && listingId.trim().isEmpty)) {
       throw const MarketplaceApiException('Choose a report reason.');
     }
-    final reportKey = '$vendorId:${reason.trim()}:${details.trim()}';
+    final reportKey =
+        '${listingId ?? vendorId}:${reason.trim()}:${details.trim()}';
     if (!_reportedVendorIds.add(reportKey)) {
       throw const MarketplaceApiException(
         'This report has already been saved on this device.',

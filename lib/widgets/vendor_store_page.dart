@@ -4,6 +4,7 @@ import 'package:flutter_map/flutter_map.dart';
 import '../models/produce_listing.dart';
 import '../models/vendor_location.dart';
 import '../models/vendor_store_profile.dart';
+import '../theme/app_theme.dart';
 import 'profile_photo_avatar.dart';
 import 'vendor_map_view.dart';
 
@@ -86,9 +87,7 @@ class _VendorStorePageState extends State<VendorStorePage> {
                             if (_hasText(profile.businessType))
                               Text(
                                 profile.businessType!,
-                                style: const TextStyle(
-                                  color: Color(0xFF777D75),
-                                ),
+                                style: const TextStyle(color: AppColors.muted),
                               ),
                           ],
                         ),
@@ -135,7 +134,7 @@ class _VendorStorePageState extends State<VendorStorePage> {
                       'Location: ${location.latitude.toStringAsFixed(5)}, '
                       '${location.longitude.toStringAsFixed(5)}',
                       style: const TextStyle(
-                        color: Color(0xFF777D75),
+                        color: AppColors.muted,
                         fontSize: 12,
                       ),
                     ),
@@ -157,7 +156,7 @@ class _VendorStorePageState extends State<VendorStorePage> {
                 padding: EdgeInsets.fromLTRB(20, 8, 20, 32),
                 child: Text(
                   'This store has no available products right now.',
-                  style: TextStyle(color: Color(0xFF777D75)),
+                  style: TextStyle(color: AppColors.muted),
                 ),
               ),
             )
@@ -191,10 +190,7 @@ class _VendorStorePageState extends State<VendorStorePage> {
         children: [
           SizedBox(
             width: 116,
-            child: Text(
-              label,
-              style: const TextStyle(color: Color(0xFF777D75)),
-            ),
+            child: Text(label, style: const TextStyle(color: AppColors.muted)),
           ),
           Expanded(
             child: Text(
@@ -253,7 +249,7 @@ class _StoreListingTile extends StatelessWidget {
                       Text(
                         '${listing.priceLabel}/${listing.unit}',
                         style: const TextStyle(
-                          color: Color(0xFF245A40),
+                          color: AppColors.primary,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -263,7 +259,7 @@ class _StoreListingTile extends StatelessWidget {
                             ? '${listing.quantity} ${listing.unit} available'
                             : 'Currently unavailable',
                         style: const TextStyle(
-                          color: Color(0xFF777D75),
+                          color: AppColors.muted,
                           fontSize: 12,
                         ),
                       ),
@@ -272,7 +268,7 @@ class _StoreListingTile extends StatelessWidget {
                         Text(
                           'Posted $postedAtLabel',
                           style: const TextStyle(
-                            color: Color(0xFF777D75),
+                            color: AppColors.muted,
                             fontSize: 10,
                           ),
                         ),
@@ -283,7 +279,7 @@ class _StoreListingTile extends StatelessWidget {
               ),
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 12),
-                child: Icon(Icons.chevron_right, color: Color(0xFF777D75)),
+                child: Icon(Icons.chevron_right, color: AppColors.muted),
               ),
             ],
           ),
@@ -312,9 +308,9 @@ class _StoreListingTile extends StatelessWidget {
   }
 
   Widget _imagePlaceholder() => const ColoredBox(
-    color: Color(0xFFE9EFE5),
+    color: AppColors.secondary,
     child: Center(
-      child: Icon(Icons.eco_outlined, color: Color(0xFF84966F), size: 32),
+      child: Icon(Icons.eco_outlined, color: AppColors.muted, size: 32),
     ),
   );
 }
