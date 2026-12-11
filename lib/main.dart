@@ -2579,7 +2579,6 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         onOpenConversation: _openConversation,
         onDeleteConversation: _deleteConversation,
         deletingConversationIds: _deletingConversationIds,
-        callHistoryStream: _voiceCallService?.watchCallHistory(),
       );
     }
     if (_section == _Section.transactions) {

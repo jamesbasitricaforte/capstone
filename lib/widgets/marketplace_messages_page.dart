@@ -23,7 +23,6 @@ class MarketplaceMessagesPage extends StatelessWidget {
     required this.onDeleteConversation,
     required this.deletingConversationIds,
     required this.currentUserId,
-    this.callHistoryStream,
   });
 
   final List<MarketplaceConversation> conversations;
@@ -34,7 +33,6 @@ class MarketplaceMessagesPage extends StatelessWidget {
   final Future<void> Function(MarketplaceConversation) onDeleteConversation;
   final Set<String> deletingConversationIds;
   final String currentUserId;
-  final Stream<List<VoiceCall>>? callHistoryStream;
 
   @override
   Widget build(BuildContext context) {
@@ -63,93 +61,6 @@ class MarketplaceMessagesPage extends StatelessWidget {
               'Private chats with buyers and vendors.',
               style: TextStyle(color: AppColors.muted),
             ),
-            if (callHistoryStream != null) ...[
-              const SizedBox(height: 16),
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Call history',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      StreamBuilder<List<VoiceCall>>(
-                        stream: callHistoryStream,
-                        builder: (context, snapshot) {
-                          final calls = snapshot.data ?? const <VoiceCall>[];
-                          if (snapshot.hasError) {
-                            return const Text(
-                              'Call history is unavailable.',
-                              style: TextStyle(color: Color(0xFF9D4038)),
-                            );
-                          }
-                          if (calls.isEmpty) {
-                            return const Text(
-                              'No voice calls yet.',
-                              style: TextStyle(color: AppColors.muted),
-                            );
-                          }
-                          return Column(
-                            children: calls.take(20).map((call) {
-                              final incoming = call.receiverId == currentUserId;
-                              final otherName = incoming
-                                  ? call.callerName
-                                  : call.receiverName;
-                              final statusLabel = switch (call.status) {
-                                VoiceCallStatus.connected ||
-                                VoiceCallStatus.ended ||
-                                VoiceCallStatus.accepted ||
-                                VoiceCallStatus.connecting => 'Completed',
-                                VoiceCallStatus.missed => 'Missed',
-                                VoiceCallStatus.declined => 'Declined',
-                                VoiceCallStatus.cancelled => 'Cancelled',
-                                VoiceCallStatus.failed => 'Failed',
-                                VoiceCallStatus.calling ||
-                                VoiceCallStatus.ringing => 'Calling',
-                              };
-                              final duration = call.durationSeconds;
-                              final time = TimeOfDay.fromDateTime(
-                                call.createdAt.toLocal(),
-                              ).format(context);
-                              return ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: Icon(
-                                  incoming
-                                      ? Icons.call_received
-                                      : Icons.call_made,
-                                  color:
-                                      call.status == VoiceCallStatus.declined ||
-                                          call.status ==
-                                              VoiceCallStatus.missed ||
-                                          call.status == VoiceCallStatus.failed
-                                      ? const Color(0xFFC94A42)
-                                      : AppColors.primary,
-                                ),
-                                title: Text(otherName),
-                                subtitle: Text(
-                                  '$statusLabel • ${call.createdAt.toLocal().year}-'
-                                  '${call.createdAt.toLocal().month.toString().padLeft(2, '0')}-'
-                                  '${call.createdAt.toLocal().day.toString().padLeft(2, '0')} '
-                                  '$time'
-                                  '${duration != null && duration > 0 ? ' • ${Duration(seconds: duration).inMinutes.remainder(60).toString().padLeft(2, '0')}:${Duration(seconds: duration).inSeconds.remainder(60).toString().padLeft(2, '0')}' : ''}',
-                                ),
-                              );
-                            }).toList(),
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
             if (isLoading) const LinearProgressIndicator(),
             if (error != null) ...[
               const SizedBox(height: 12),
@@ -256,6 +167,17 @@ class _MarketplaceConversationDialogState
   bool _isSending = false;
   bool _startingCall = false;
   VoiceCallService? _ownedVoiceCallService;
+  late final Stream<List<MarketplaceMessage>> _messagesStream;
+  Stream<List<VoiceCall>>? _callsStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _messagesStream = widget.repository.watchMessages(widget.conversation.id);
+    _callsStream = widget.voiceCallService?.watchConversationCalls(
+      widget.conversation.id,
+    );
+  }
 
   @override
   void dispose() {
@@ -503,7 +425,7 @@ class _MarketplaceConversationDialogState
           children: [
             Expanded(
               child: StreamBuilder<List<MarketplaceMessage>>(
-                stream: widget.repository.watchMessages(widget.conversation.id),
+                stream: _messagesStream,
                 builder: (context, snapshot) {
                   if (snapshot.hasError) {
                     final errorText = snapshot.error.toString().toLowerCase();
@@ -517,122 +439,148 @@ class _MarketplaceConversationDialogState
                         : 'Could not load messages.';
                     return Center(child: Text(message));
                   }
-                  final messages = snapshot.data ?? const [];
-                  if (messages.isEmpty) {
-                    return const Center(
-                      child: Text('Start the conversation with a message.'),
-                    );
-                  }
-                  return ListView.builder(
-                    reverse: true,
-                    itemCount: messages.length,
-                    itemBuilder: (context, index) {
-                      final message = messages[messages.length - 1 - index];
-                      final mine = message.senderUid == widget.currentUserId;
-                      final photoUrl = mine ? myPhotoUrl : otherPhotoUrl;
-                      final photoBytes = mine ? myPhotoBytes : otherPhotoBytes;
-                      return Align(
-                        alignment: mine
-                            ? Alignment.centerRight
-                            : Alignment.centerLeft,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            if (!mine) ...[
-                              ProfilePhotoAvatar(
-                                radius: 15,
-                                photoUrl: photoUrl,
-                                photoBytes: photoBytes,
-                              ),
-                              const SizedBox(width: 4),
-                            ],
-                            Flexible(
-                              child: Card(
-                                color: mine
-                                    ? AppColors.secondary
-                                    : AppColors.background,
-                                child: Padding(
-                                  padding: const EdgeInsets.all(8),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.end,
-                                    children: [
-                                      if (message.imageUrl != null)
-                                        ClipRRect(
-                                          borderRadius: BorderRadius.circular(
-                                            8,
-                                          ),
-                                          child: Image.network(
-                                            message.imageUrl!,
-                                            width: 220,
-                                            height: 180,
-                                            fit: BoxFit.cover,
-                                            errorBuilder: (_, _, _) =>
-                                                const SizedBox(
-                                                  width: 220,
-                                                  height: 100,
-                                                  child: Center(
-                                                    child: Text(
-                                                      'Image unavailable',
-                                                    ),
-                                                  ),
-                                                ),
-                                          ),
-                                        )
-                                      else if (message.imageBytes != null)
-                                        Image.memory(
-                                          message.imageBytes!,
-                                          width: 220,
-                                          height: 180,
-                                          fit: BoxFit.cover,
-                                        ),
-                                      if (message.text.isNotEmpty)
-                                        ConstrainedBox(
-                                          constraints: const BoxConstraints(
-                                            maxWidth: 280,
-                                          ),
-                                          child: Text(message.text),
-                                        ),
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
+                  return StreamBuilder<List<VoiceCall>>(
+                    stream: _callsStream,
+                    builder: (context, callsSnapshot) {
+                      final messages =
+                          snapshot.data ?? const <MarketplaceMessage>[];
+                      final calls = callsSnapshot.data ?? const <VoiceCall>[];
+                      // Merge chat messages and calls into one chronological
+                      // thread so the call records appear inside the
+                      // conversation itself.
+                      final entries = <Object>[...messages, ...calls]
+                        ..sort(
+                          (a, b) =>
+                              _threadTimestamp(a)
+                                  .compareTo(_threadTimestamp(b)),
+                        );
+                      if (entries.isEmpty) {
+                        return const Center(
+                          child: Text('Start the conversation with a message.'),
+                        );
+                      }
+                      return ListView.builder(
+                        reverse: true,
+                        itemCount: entries.length,
+                        itemBuilder: (context, index) {
+                          final entry = entries[entries.length - 1 - index];
+                          if (entry is VoiceCall) {
+                            return _CallThreadEntry(
+                              call: entry,
+                              currentUserId: widget.currentUserId,
+                            );
+                          }
+                          final message = entry as MarketplaceMessage;
+                          final mine =
+                              message.senderUid == widget.currentUserId;
+                          final photoUrl = mine ? myPhotoUrl : otherPhotoUrl;
+                          final photoBytes = mine
+                              ? myPhotoBytes
+                              : otherPhotoBytes;
+                          return Align(
+                            alignment: mine
+                                ? Alignment.centerRight
+                                : Alignment.centerLeft,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                if (!mine) ...[
+                                  ProfilePhotoAvatar(
+                                    radius: 15,
+                                    photoUrl: photoUrl,
+                                    photoBytes: photoBytes,
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                Flexible(
+                                  child: Card(
+                                    color: mine
+                                        ? AppColors.secondary
+                                        : AppColors.background,
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(8),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.end,
                                         children: [
-                                          Text(
-                                            TimeOfDay.fromDateTime(
-                                              message.createdAt.toLocal(),
-                                            ).format(context),
-                                            style: const TextStyle(
-                                              fontSize: 10,
-                                              color: Colors.black54,
+                                          if (message.imageUrl != null)
+                                            ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                              child: Image.network(
+                                                message.imageUrl!,
+                                                width: 220,
+                                                height: 180,
+                                                fit: BoxFit.cover,
+                                                errorBuilder: (_, _, _) =>
+                                                    const SizedBox(
+                                                      width: 220,
+                                                      height: 100,
+                                                      child: Center(
+                                                        child: Text(
+                                                          'Image unavailable',
+                                                        ),
+                                                      ),
+                                                    ),
+                                              ),
+                                            )
+                                          else if (message.imageBytes != null)
+                                            Image.memory(
+                                              message.imageBytes!,
+                                              width: 220,
+                                              height: 180,
+                                              fit: BoxFit.cover,
                                             ),
-                                          ),
-                                          IconButton(
-                                            tooltip: 'Delete for me',
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                            onPressed: () =>
-                                                _deleteForMe(message),
-                                            icon: const Icon(
-                                              Icons.delete_outline,
-                                              size: 17,
+                                          if (message.text.isNotEmpty)
+                                            ConstrainedBox(
+                                              constraints: const BoxConstraints(
+                                                maxWidth: 280,
+                                              ),
+                                              child: Text(message.text),
                                             ),
+                                          Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                TimeOfDay.fromDateTime(
+                                                  message.createdAt.toLocal(),
+                                                ).format(context),
+                                                style: const TextStyle(
+                                                  fontSize: 10,
+                                                  color: Colors.black54,
+                                                ),
+                                              ),
+                                              IconButton(
+                                                tooltip: 'Delete for me',
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                onPressed: () =>
+                                                    _deleteForMe(message),
+                                                icon: const Icon(
+                                                  Icons.delete_outline,
+                                                  size: 17,
+                                                ),
+                                              ),
+                                            ],
                                           ),
                                         ],
                                       ),
-                                    ],
+                                    ),
                                   ),
                                 ),
-                              ),
+                                if (mine) ...[
+                                  const SizedBox(width: 4),
+                                  ProfilePhotoAvatar(
+                                    radius: 15,
+                                    photoUrl: photoUrl,
+                                    photoBytes: photoBytes,
+                                  ),
+                                ],
+                              ],
                             ),
-                            if (mine) ...[
-                              const SizedBox(width: 4),
-                              ProfilePhotoAvatar(
-                                radius: 15,
-                                photoUrl: photoUrl,
-                                photoBytes: photoBytes,
-                              ),
-                            ],
-                          ],
-                        ),
+                          );
+                        },
                       );
                     },
                   );
@@ -711,6 +659,94 @@ class _MarketplaceConversationDialogState
           child: const Text('Close'),
         ),
       ],
+    );
+  }
+}
+
+DateTime _threadTimestamp(Object entry) {
+  if (entry is MarketplaceMessage) return entry.createdAt;
+  if (entry is VoiceCall) return entry.createdAt;
+  return DateTime.fromMillisecondsSinceEpoch(0);
+}
+
+/// A call record rendered inline in the conversation timeline.
+class _CallThreadEntry extends StatelessWidget {
+  const _CallThreadEntry({required this.call, required this.currentUserId});
+
+  final VoiceCall call;
+  final String currentUserId;
+
+  @override
+  Widget build(BuildContext context) {
+    final incoming = call.receiverId == currentUserId;
+    final direction = incoming ? 'Incoming' : 'Outgoing';
+    final isProblem =
+        call.status == VoiceCallStatus.declined ||
+        call.status == VoiceCallStatus.missed ||
+        call.status == VoiceCallStatus.cancelled ||
+        call.status == VoiceCallStatus.failed;
+    final statusLabel = switch (call.status) {
+      VoiceCallStatus.calling || VoiceCallStatus.ringing => 'Calling',
+      VoiceCallStatus.accepted || VoiceCallStatus.connecting => 'Connecting',
+      VoiceCallStatus.connected => 'Connected',
+      VoiceCallStatus.ended => 'Ended',
+      VoiceCallStatus.missed => 'Missed',
+      VoiceCallStatus.declined => 'Declined',
+      VoiceCallStatus.cancelled => 'Cancelled',
+      VoiceCallStatus.failed => 'Failed',
+    };
+    final durationSeconds = call.durationSeconds;
+    final durationText = durationSeconds != null && durationSeconds > 0
+        ? ' · ${Duration(seconds: durationSeconds).inMinutes.remainder(60).toString().padLeft(2, '0')}'
+              ':${Duration(seconds: durationSeconds).inSeconds.remainder(60).toString().padLeft(2, '0')}'
+        : '';
+    final time = TimeOfDay.fromDateTime(call.createdAt.toLocal())
+        .format(context);
+    final accent = isProblem ? const Color(0xFFC94A42) : AppColors.primary;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Flexible(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: AppColors.background,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: isProblem
+                      ? const Color(0xFFC94A42)
+                      : AppColors.secondary,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    incoming ? Icons.call_received : Icons.call_made,
+                    size: 16,
+                    color: accent,
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      '$direction call · $statusLabel$durationText · $time',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: isProblem
+                            ? const Color(0xFF9D4038)
+                            : AppColors.muted,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

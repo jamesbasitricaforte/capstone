@@ -116,32 +116,38 @@ class VoiceCallService {
     if (uid == null) {
       return const Stream<VoiceCall>.empty();
     }
-    return _calls
-        .where('receiverId', isEqualTo: uid)
-        .snapshots()
-        .asyncExpand((snapshot) async* {
-          for (final document in snapshot.docs) {
-            final data = document.data();
-            if (data['status'] != 'ringing') continue;
-            final offer = data['offer'];
-            if (offer is! Map ||
-                offer['type'] != 'offer' ||
-                offer['sdp'] is! String ||
-                (offer['sdp'] as String).isEmpty) {
-              continue;
-            }
-            final call = VoiceCall.fromDocument(document);
-            final age = DateTime.now().difference(call.createdAt);
-            if (age <= const Duration(seconds: 45)) yield call;
-          }
-        });
+    return _calls.where('receiverId', isEqualTo: uid).snapshots().asyncExpand((
+      snapshot,
+    ) async* {
+      for (final document in snapshot.docs) {
+        final data = document.data();
+        if (data['status'] != 'ringing') continue;
+        final offer = data['offer'];
+        if (offer is! Map ||
+            offer['type'] != 'offer' ||
+            offer['sdp'] is! String ||
+            (offer['sdp'] as String).isEmpty) {
+          continue;
+        }
+        final call = VoiceCall.fromDocument(document);
+        final age = DateTime.now().difference(call.createdAt);
+        if (age <= const Duration(seconds: 45)) yield call;
+      }
+    });
   }
 
   Stream<VoiceCall> watchCall(String callId) {
     return _calls.doc(callId).snapshots().map(VoiceCall.fromDocument);
   }
 
-  Stream<List<VoiceCall>> watchCallHistory() {
+  Stream<List<VoiceCall>> watchCallHistory() => _watchCalls();
+
+  /// Calls belonging to one chat thread, so they can be shown inline with the
+  /// conversation messages instead of a separate call history list.
+  Stream<List<VoiceCall>> watchConversationCalls(String conversationId) =>
+      _watchCalls(conversationId: conversationId);
+
+  Stream<List<VoiceCall>> _watchCalls({String? conversationId}) {
     final uid = currentUserId;
     if (uid == null) return const Stream<List<VoiceCall>>.empty();
 
@@ -151,32 +157,29 @@ class VoiceCallService {
     StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
     receiverSubscription;
 
+    void ingest(QuerySnapshot<Map<String, dynamic>> snapshot) {
+      for (final document in snapshot.docs) {
+        final call = VoiceCall.fromDocument(document);
+        if (conversationId != null && call.conversationId != conversationId) {
+          continue;
+        }
+        callsById[document.id] = call;
+      }
+      final calls = callsById.values.toList()
+        ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      if (!controller.isClosed) controller.add(List.unmodifiable(calls));
+    }
+
     controller = StreamController<List<VoiceCall>>(
       onListen: () {
-        void publish() {
-          final calls = callsById.values.toList()
-            ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
-          if (!controller.isClosed) controller.add(List.unmodifiable(calls));
-        }
-
         callerSubscription = _calls
             .where('callerId', isEqualTo: uid)
             .snapshots()
-            .listen((snapshot) {
-              for (final document in snapshot.docs) {
-                callsById[document.id] = VoiceCall.fromDocument(document);
-              }
-              publish();
-            });
+            .listen(ingest);
         receiverSubscription = _calls
             .where('receiverId', isEqualTo: uid)
             .snapshots()
-            .listen((snapshot) {
-              for (final document in snapshot.docs) {
-                callsById[document.id] = VoiceCall.fromDocument(document);
-              }
-              publish();
-            });
+            .listen(ingest);
       },
       onCancel: () async {
         await callerSubscription?.cancel();
@@ -657,56 +660,56 @@ class VoiceCallService {
 
   Future<void> _listenToCall(String callId, {required bool isCaller}) async {
     await _callSubscription?.cancel();
-    _callSubscription = _calls.doc(callId).snapshots().listen(
-      (snapshot) async {
-        final data = snapshot.data();
-        if (data == null) return;
-        final status = data['status'] as String?;
-        if (status == 'accepted' ||
-            status == 'connecting' ||
-            status == 'connected') {
-          _cancelRingTimer();
-        }
-        if (status == 'accepted' || status == 'connecting') {
-          _startConnectTimer(callId);
-        }
-        if (status == 'connected') {
-          _cancelConnectTimer();
-        }
-        if (isCaller &&
-            (status == 'accepted' ||
+    _callSubscription = _calls
+        .doc(callId)
+        .snapshots()
+        .listen(
+          (snapshot) async {
+            final data = snapshot.data();
+            if (data == null) return;
+            final status = data['status'] as String?;
+            if (status == 'accepted' ||
                 status == 'connecting' ||
-                status == 'connected')) {
-          final answerData = data['answer'];
-          if (answerData is Map) {
-            await _applyRemoteAnswer(
-              callId,
-              Map<String, dynamic>.from(answerData),
-            );
-          }
-        }
-        if (const [
-          'declined',
-          'cancelled',
-          'ended',
-          'failed',
-          'missed',
-        ].contains(status)) {
-          // Do not await here: cleanup cancels this very subscription, and
-          // awaiting its cancellation from inside the listener can deadlock.
-          unawaited(cleanup());
-        }
-      },
-      onError: (Object error, StackTrace stackTrace) {
-        debugPrint('Could not watch call status: $error');
-      },
-    );
+                status == 'connected') {
+              _cancelRingTimer();
+            }
+            if (status == 'accepted' || status == 'connecting') {
+              _startConnectTimer(callId);
+            }
+            if (status == 'connected') {
+              _cancelConnectTimer();
+            }
+            if (isCaller &&
+                (status == 'accepted' ||
+                    status == 'connecting' ||
+                    status == 'connected')) {
+              final answerData = data['answer'];
+              if (answerData is Map) {
+                await _applyRemoteAnswer(
+                  callId,
+                  Map<String, dynamic>.from(answerData),
+                );
+              }
+            }
+            if (const [
+              'declined',
+              'cancelled',
+              'ended',
+              'failed',
+              'missed',
+            ].contains(status)) {
+              // Do not await here: cleanup cancels this very subscription, and
+              // awaiting its cancellation from inside the listener can deadlock.
+              unawaited(cleanup());
+            }
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            debugPrint('Could not watch call status: $error');
+          },
+        );
   }
 
-  Future<void> _applyRemoteAnswer(
-    String callId,
-    Map<String, dynamic> answer,
-  ) {
+  Future<void> _applyRemoteAnswer(String callId, Map<String, dynamic> answer) {
     if (_remoteDescriptionApplied) return Future<void>.value();
     final pending = _remoteAnswerFuture;
     if (pending != null) return pending;
@@ -776,7 +779,8 @@ class VoiceCallService {
   Future<void> cancelCall(VoiceCall call) =>
       _updateTerminalStatus(call.id, 'cancelled');
 
-  Future<void> endCall(VoiceCall call) => _updateTerminalStatus(call.id, 'ended');
+  Future<void> endCall(VoiceCall call) =>
+      _updateTerminalStatus(call.id, 'ended');
 
   Future<void> failCall(String callId) =>
       _updateTerminalStatus(callId, 'failed');
