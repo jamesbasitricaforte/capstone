@@ -155,6 +155,10 @@ abstract interface class MarketplaceRepository implements ReverseGeocoder {
   Future<void> sendEmailVerification();
   Future<MarketplaceAccount?> refreshEmailVerificationStatus();
   Future<void> requestPasswordReset(String email);
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  });
   Future<void> signOut();
   Future<List<ProduceListing>> loadListings();
   Future<List<ProduceListing>> loadPublicListings();
@@ -191,6 +195,10 @@ abstract interface class MarketplaceRepository implements ReverseGeocoder {
     required String reason,
     required String details,
     String? listingId,
+  });
+  Future<void> submitSecurityReport({
+    required String category,
+    required String details,
   });
   Future<void> reviewVendor({
     required String vendorId,
@@ -397,6 +405,16 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
   Future<void> requestPasswordReset(String email) async {
     throw const MarketplaceApiException(
       'Password reset is unavailable for accounts stored only on this device.',
+    );
+  }
+
+  @override
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    throw const MarketplaceApiException(
+      'Password change is unavailable for accounts stored only on this device.',
     );
   }
 
@@ -695,6 +713,20 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
     if (!_reportedVendorIds.add(reportKey)) {
       throw const MarketplaceApiException(
         'This report has already been saved on this device.',
+      );
+    }
+  }
+
+  @override
+  Future<void> submitSecurityReport({
+    required String category,
+    required String details,
+  }) async {
+    _requirePurchaser();
+    if (category.trim().isEmpty || details.trim().isEmpty ||
+        details.trim().length > 2000) {
+      throw const MarketplaceApiException(
+        'Choose a category and enter details up to 2,000 characters.',
       );
     }
   }

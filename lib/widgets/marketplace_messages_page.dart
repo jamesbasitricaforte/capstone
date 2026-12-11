@@ -4,9 +4,13 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../data/marketplace_repository.dart';
+import '../data/security_validation.dart';
+import '../data/voice_call_service.dart';
 import '../models/marketplace_messaging.dart';
+import '../models/voice_call.dart';
 import '../theme/app_theme.dart';
 import 'profile_photo_avatar.dart';
+import 'voice_call_screen.dart';
 
 class MarketplaceMessagesPage extends StatelessWidget {
   const MarketplaceMessagesPage({
@@ -19,6 +23,7 @@ class MarketplaceMessagesPage extends StatelessWidget {
     required this.onDeleteConversation,
     required this.deletingConversationIds,
     required this.currentUserId,
+    this.callHistoryStream,
   });
 
   final List<MarketplaceConversation> conversations;
@@ -29,6 +34,7 @@ class MarketplaceMessagesPage extends StatelessWidget {
   final Future<void> Function(MarketplaceConversation) onDeleteConversation;
   final Set<String> deletingConversationIds;
   final String currentUserId;
+  final Stream<List<VoiceCall>>? callHistoryStream;
 
   @override
   Widget build(BuildContext context) {
@@ -57,6 +63,93 @@ class MarketplaceMessagesPage extends StatelessWidget {
               'Private chats with buyers and vendors.',
               style: TextStyle(color: AppColors.muted),
             ),
+            if (callHistoryStream != null) ...[
+              const SizedBox(height: 16),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Call history',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      StreamBuilder<List<VoiceCall>>(
+                        stream: callHistoryStream,
+                        builder: (context, snapshot) {
+                          final calls = snapshot.data ?? const <VoiceCall>[];
+                          if (snapshot.hasError) {
+                            return const Text(
+                              'Call history is unavailable.',
+                              style: TextStyle(color: Color(0xFF9D4038)),
+                            );
+                          }
+                          if (calls.isEmpty) {
+                            return const Text(
+                              'No voice calls yet.',
+                              style: TextStyle(color: AppColors.muted),
+                            );
+                          }
+                          return Column(
+                            children: calls.take(20).map((call) {
+                              final incoming = call.receiverId == currentUserId;
+                              final otherName = incoming
+                                  ? call.callerName
+                                  : call.receiverName;
+                              final statusLabel = switch (call.status) {
+                                VoiceCallStatus.connected ||
+                                VoiceCallStatus.ended ||
+                                VoiceCallStatus.accepted ||
+                                VoiceCallStatus.connecting => 'Completed',
+                                VoiceCallStatus.missed => 'Missed',
+                                VoiceCallStatus.declined => 'Declined',
+                                VoiceCallStatus.cancelled => 'Cancelled',
+                                VoiceCallStatus.failed => 'Failed',
+                                VoiceCallStatus.calling ||
+                                VoiceCallStatus.ringing => 'Calling',
+                              };
+                              final duration = call.durationSeconds;
+                              final time = TimeOfDay.fromDateTime(
+                                call.createdAt.toLocal(),
+                              ).format(context);
+                              return ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(
+                                  incoming
+                                      ? Icons.call_received
+                                      : Icons.call_made,
+                                  color:
+                                      call.status == VoiceCallStatus.declined ||
+                                          call.status ==
+                                              VoiceCallStatus.missed ||
+                                          call.status == VoiceCallStatus.failed
+                                      ? const Color(0xFFC94A42)
+                                      : AppColors.primary,
+                                ),
+                                title: Text(otherName),
+                                subtitle: Text(
+                                  '$statusLabel • ${call.createdAt.toLocal().year}-'
+                                  '${call.createdAt.toLocal().month.toString().padLeft(2, '0')}-'
+                                  '${call.createdAt.toLocal().day.toString().padLeft(2, '0')} '
+                                  '$time'
+                                  '${duration != null && duration > 0 ? ' • ${Duration(seconds: duration).inMinutes.remainder(60).toString().padLeft(2, '0')}:${Duration(seconds: duration).inSeconds.remainder(60).toString().padLeft(2, '0')}' : ''}',
+                                ),
+                              );
+                            }).toList(),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             if (isLoading) const LinearProgressIndicator(),
             if (error != null) ...[
               const SizedBox(height: 12),
@@ -141,11 +234,13 @@ class MarketplaceConversationDialog extends StatefulWidget {
     required this.repository,
     required this.conversation,
     required this.currentUserId,
+    this.voiceCallService,
   });
 
   final MarketplaceRepository repository;
   final MarketplaceConversation conversation;
   final String currentUserId;
+  final VoiceCallService? voiceCallService;
 
   @override
   State<MarketplaceConversationDialog> createState() =>
@@ -159,9 +254,12 @@ class _MarketplaceConversationDialogState
   String? _imageName;
   Object? _sendError;
   bool _isSending = false;
+  bool _startingCall = false;
+  VoiceCallService? _ownedVoiceCallService;
 
   @override
   void dispose() {
+    _ownedVoiceCallService?.dispose();
     _messageController.dispose();
     super.dispose();
   }
@@ -172,7 +270,8 @@ class _MarketplaceConversationDialogState
       if (result.isEmpty) return;
       final file = result.single;
       final bytes = await file.readAsBytes();
-      if (bytes.length > 5 * 1024 * 1024) {
+      if (bytes.length > 5 * 1024 * 1024 ||
+          !hasSupportedImageSignature(bytes)) {
         setState(() => _sendError = 'Images must be 5 MB or smaller.');
         return;
       }
@@ -241,6 +340,52 @@ class _MarketplaceConversationDialogState
     } catch (error) {
       if (!mounted) return;
       setState(() => _sendError = error);
+    }
+  }
+
+  Future<void> _startVoiceCall() async {
+    if (_startingCall) return;
+    // Reuse the caller-owned service from the app shell when it is provided so
+    // incoming-call tracking shares one WebRTC session. Otherwise keep a dialog
+    // scoped service alive for the duration of the call and dispose it after.
+    final ownedService = widget.voiceCallService == null
+        ? (_ownedVoiceCallService ??= VoiceCallService())
+        : null;
+    final voiceCallService = widget.voiceCallService ?? ownedService!;
+    final isBuyer = widget.currentUserId == widget.conversation.buyerUid;
+    final receiverId = isBuyer
+        ? widget.conversation.vendorUid
+        : widget.conversation.buyerUid;
+    final receiverName = isBuyer
+        ? widget.conversation.vendorLabel
+        : widget.conversation.buyerLabel;
+    final receiverPhoto = isBuyer
+        ? widget.conversation.vendorPhotoUrl
+        : widget.conversation.buyerPhotoUrl;
+
+    setState(() {
+      _startingCall = true;
+      _sendError = null;
+    });
+    try {
+      final call = await voiceCallService.startCall(
+        conversationId: widget.conversation.id,
+        receiverId: receiverId,
+        receiverName: receiverName,
+        receiverPhoto: receiverPhoto,
+      );
+      if (!mounted) return;
+      await VoiceCallScreen.showOutgoing(
+        context: context,
+        service: voiceCallService,
+        call: call,
+        currentUserId: widget.currentUserId,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _sendError = error.toString());
+    } finally {
+      if (mounted) setState(() => _startingCall = false);
     }
   }
 
@@ -332,6 +477,17 @@ class _MarketplaceConversationDialogState
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
+          ),
+          IconButton(
+            tooltip: 'Start voice call',
+            onPressed: _startingCall ? null : _startVoiceCall,
+            icon: _startingCall
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.phone_outlined),
           ),
           IconButton(
             tooltip: 'Report this user',

@@ -1421,7 +1421,7 @@ service cloud.firestore {
         ])
         && request.resource.data.reporter_uid == request.auth.uid
         && request.resource.data.reporter_email == request.auth.token.email
-        && request.resource.data.target_type in ['user', 'listing']
+        && request.resource.data.target_type in ['user', 'listing', 'security']
         && request.resource.data.target_id is string
         && request.resource.data.target_id.size() > 0
         && request.resource.data.reason is string
@@ -1524,7 +1524,7 @@ service cloud.firestore {
         && request.resource.data.action is string
         && request.resource.data.action.size() > 0
         && request.resource.data.action.size() <= 80
-        && request.resource.data.target_type in ['user', 'listing', 'report']
+        && request.resource.data.target_type in ['user', 'listing', 'report', 'security']
         && request.resource.data.target_id is string
         && request.resource.data.target_id.size() > 0
         && request.resource.data.target_id.size() <= 128
@@ -1534,5 +1534,334 @@ service cloud.firestore {
         && request.resource.data.created_at == request.time;
       allow update, delete: if false;
     }
+
+    match /security_events/{eventId} {
+      allow read: if isAdmin();
+      allow create: if signedIn()
+        && hasActiveAccount(request.auth.uid)
+        && request.resource.data.keys().hasAll([
+          'user_uid',
+          'user_role',
+          'action',
+          'target_id',
+          'result',
+          'created_at'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'user_uid',
+          'user_role',
+          'action',
+          'target_id',
+          'result',
+          'details',
+          'created_at'
+        ])
+        && request.resource.data.user_uid == request.auth.uid
+        && request.resource.data.user_role in ['Buyer', 'Vendor', 'Admin']
+        && request.resource.data.action is string
+        && request.resource.data.action.size() > 0
+        && request.resource.data.action.size() <= 80
+        && request.resource.data.target_id is string
+        && request.resource.data.target_id.size() <= 128
+        && request.resource.data.result in ['success', 'failure', 'blocked', 'suspicious']
+        && request.resource.data.created_at == request.time
+        && (
+          !request.resource.data.keys().hasAny(['details'])
+          || (
+            request.resource.data.details is string
+            && request.resource.data.details.size() <= 1000
+          )
+        );
+      allow update, delete: if false;
+    }
+
+    match /users/{userId}/devices/{deviceId} {
+      allow read: if signedIn() && request.auth.uid == userId;
+      allow create, update: if signedIn()
+        && request.auth.uid == userId
+        && hasActiveAccount(userId)
+        && request.resource.data.keys().hasAll([
+          'token',
+          'platform',
+          'updated_at'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'token',
+          'platform',
+          'updated_at'
+        ])
+        && request.resource.data.token is string
+        && request.resource.data.token.size() >= 32
+        && request.resource.data.token.size() <= 4096
+        && request.resource.data.platform == 'android'
+        && request.resource.data.updated_at == request.time;
+      allow delete: if signedIn() && request.auth.uid == userId;
+    }
+
+    match /calls/{callId} {
+      function callParticipant() {
+        return signedIn()
+          && (
+            resource.data.callerId == request.auth.uid
+            || resource.data.receiverId == request.auth.uid
+          );
+      }
+
+      function validCallCreate() {
+        let conversationPath = /databases/$(database)/documents/marketplace_conversations/$(request.resource.data.conversationId);
+        let conversation = get(conversationPath).data;
+        return signedIn()
+          && request.resource.data.callerId == request.auth.uid
+          && isPurchaser(request.auth.uid)
+          && request.resource.data.receiverId is string
+          && request.resource.data.receiverId != request.auth.uid
+          && hasActiveAccount(request.resource.data.receiverId)
+          && get(
+            /databases/$(database)/documents/users/$(request.resource.data.receiverId)
+          ).data.role in ['Buyer', 'Vendor']
+          && exists(conversationPath)
+          && (
+            (
+              conversation.buyer_uid == request.resource.data.callerId
+              && conversation.vendor_uid == request.resource.data.receiverId
+            )
+            || (
+              conversation.vendor_uid == request.resource.data.callerId
+              && conversation.buyer_uid == request.resource.data.receiverId
+            )
+          )
+          && request.resource.data.callId == callId
+          && request.resource.data.callType == 'voice'
+          && request.resource.data.status == 'calling'
+          && request.resource.data.conversationId is string
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.keys().hasAll([
+            'callId',
+            'conversationId',
+            'callerId',
+            'callerName',
+            'callerPhoto',
+            'receiverId',
+            'receiverName',
+            'receiverPhoto',
+            'callType',
+            'status',
+            'offer',
+            'answer',
+            'createdAt',
+            'acceptedAt',
+            'connectedAt',
+            'endedAt',
+            'endedBy',
+            'updatedAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'callId',
+            'conversationId',
+            'callerId',
+            'callerName',
+            'callerPhoto',
+            'receiverId',
+            'receiverName',
+            'receiverPhoto',
+            'callType',
+            'status',
+            'offer',
+            'answer',
+            'createdAt',
+            'acceptedAt',
+            'connectedAt',
+            'endedAt',
+            'endedBy',
+            'durationSeconds',
+            'updatedAt'
+          ]);
+      }
+
+      allow get: if callParticipant();
+      allow list: if signedIn()
+        && (
+          resource.data.callerId == request.auth.uid
+          || resource.data.receiverId == request.auth.uid
+        );
+      allow create: if validCallCreate();
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status',
+          'offer',
+          'answer',
+          'acceptedAt',
+          'connectedAt',
+          'endedAt',
+          'endedBy',
+          'durationSeconds',
+          'updatedAt'
+        ])
+        && request.resource.data.callerId == resource.data.callerId
+        && request.resource.data.receiverId == resource.data.receiverId
+        && request.resource.data.conversationId == resource.data.conversationId
+        && request.resource.data.callType == resource.data.callType
+        && (
+          (
+            resource.data.callerId == request.auth.uid
+          )
+          || (
+            resource.data.receiverId == request.auth.uid
+          )
+        )
+        && (
+          (
+            resource.data.status == 'ringing'
+            && resource.data.receiverId == request.auth.uid
+            && request.resource.data.status == 'accepted'
+            && request.resource.data.offer == resource.data.offer
+            && request.resource.data.answer == resource.data.answer
+            && request.resource.data.acceptedAt == request.time
+            && request.resource.data.updatedAt == request.time
+          )
+          || (
+            resource.data.status == 'accepted'
+            && resource.data.receiverId == request.auth.uid
+            && request.resource.data.status == 'connecting'
+            && request.resource.data.offer == resource.data.offer
+            && request.resource.data.answer is map
+            && request.resource.data.answer.type == 'answer'
+            && request.resource.data.answer.sdp is string
+            && request.resource.data.answer.sdp.size() > 0
+            && request.resource.data.updatedAt == request.time
+          )
+          || (
+            resource.data.status in ['calling', 'ringing']
+            && resource.data.callerId == request.auth.uid
+            && request.resource.data.status == 'ringing'
+            && request.resource.data.offer is map
+            && request.resource.data.offer.type == 'offer'
+            && request.resource.data.offer.sdp is string
+            && request.resource.data.offer.sdp.size() > 0
+            && request.resource.data.answer == resource.data.answer
+            && request.resource.data.updatedAt == request.time
+          )
+          || (
+            resource.data.status in ['calling', 'ringing']
+            && resource.data.callerId == request.auth.uid
+            && request.resource.data.status == 'cancelled'
+            && request.resource.data.endedBy == request.auth.uid
+            && request.resource.data.endedAt == request.time
+            && request.resource.data.updatedAt == request.time
+          )
+          || (
+            resource.data.status in ['calling', 'ringing']
+            && resource.data.receiverId == request.auth.uid
+            && request.resource.data.status == 'declined'
+            && request.resource.data.endedBy == request.auth.uid
+            && request.resource.data.endedAt == request.time
+            && request.resource.data.updatedAt == request.time
+          )
+          || (
+            resource.data.status in ['calling', 'ringing', 'accepted', 'connecting', 'connected']
+            && (
+              resource.data.callerId == request.auth.uid
+              || resource.data.receiverId == request.auth.uid
+            )
+            && request.resource.data.status in ['ended', 'failed']
+            && request.resource.data.endedBy == request.auth.uid
+            && request.resource.data.endedAt == request.time
+            && request.resource.data.updatedAt == request.time
+          )
+          || (
+            resource.data.status in ['calling', 'ringing']
+            && resource.data.callerId == request.auth.uid
+            && request.resource.data.status == 'missed'
+            && request.resource.data.endedBy == request.auth.uid
+            && request.resource.data.endedAt == request.time
+            && request.resource.data.updatedAt == request.time
+          )
+          || (
+            resource.data.status in ['accepted', 'connecting']
+            && (
+              resource.data.callerId == request.auth.uid
+              || resource.data.receiverId == request.auth.uid
+            )
+            && request.resource.data.status == 'connected'
+            && request.resource.data.connectedAt == request.time
+            && request.resource.data.updatedAt == request.time
+          )
+        );
+      allow delete: if false;
+
+      match /callerCandidates/{candidateId} {
+        allow read: if signedIn()
+          && (
+            get(/databases/$(database)/documents/calls/$(callId)).data.callerId
+              == request.auth.uid
+            || get(/databases/$(database)/documents/calls/$(callId)).data.receiverId
+              == request.auth.uid
+          );
+        allow create: if signedIn()
+          && get(/databases/$(database)/documents/calls/$(callId)).data.callerId
+            == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+            'candidate',
+            'sdpMid',
+            'sdpMLineIndex',
+            'createdAt'
+          ])
+          && request.resource.data.candidate is string
+          && (
+            request.resource.data.sdpMid == null
+            || request.resource.data.sdpMid is string
+          )
+          && (
+            request.resource.data.sdpMLineIndex == null
+            || request.resource.data.sdpMLineIndex is int
+          )
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.keys().hasAll([
+            'candidate',
+            'sdpMid',
+            'sdpMLineIndex',
+            'createdAt'
+          ]);
+        allow update, delete: if false;
+      }
+
+      match /receiverCandidates/{candidateId} {
+        allow read: if signedIn()
+          && (
+            get(/databases/$(database)/documents/calls/$(callId)).data.callerId
+              == request.auth.uid
+            || get(/databases/$(database)/documents/calls/$(callId)).data.receiverId
+              == request.auth.uid
+          );
+        allow create: if signedIn()
+          && get(/databases/$(database)/documents/calls/$(callId)).data.receiverId
+            == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+            'candidate',
+            'sdpMid',
+            'sdpMLineIndex',
+            'createdAt'
+          ])
+          && request.resource.data.candidate is string
+          && (
+            request.resource.data.sdpMid == null
+            || request.resource.data.sdpMid is string
+          )
+          && (
+            request.resource.data.sdpMLineIndex == null
+            || request.resource.data.sdpMLineIndex is int
+          )
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.keys().hasAll([
+            'candidate',
+            'sdpMid',
+            'sdpMLineIndex',
+            'createdAt'
+          ]);
+        allow update, delete: if false;
+      }
+    }
+
   }
 }

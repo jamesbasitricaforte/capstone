@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
+import 'security_validation.dart';
 
 const maxFirestoreImageBytes = 5 * 1000 * 1000;
 const maxFirestoreImageChunkBytes = 625 * 1000;
@@ -30,6 +31,11 @@ Uint8List _compressImageForFirestore(
   required int maxBytes,
   required String failureMessage,
 }) {
+  if (!hasSupportedImageSignature(bytes)) {
+    throw const FormatException(
+      'Choose a supported JPG, PNG, GIF, or WebP image.',
+    );
+  }
   final decoded = img.decodeImage(bytes);
   if (decoded == null) {
     throw const FormatException('This image format is not supported.');

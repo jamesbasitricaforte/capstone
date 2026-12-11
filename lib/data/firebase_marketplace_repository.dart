@@ -15,6 +15,7 @@ import 'firestore_image_compressor.dart';
 import 'firebase_listing_service.dart';
 import 'marketplace_repository.dart';
 import 'marketplace_service.dart';
+import 'security_validation.dart';
 
 class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
   FirebaseMarketplaceRepository({
@@ -56,6 +57,43 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
       StreamController<String>.broadcast();
   late final StreamSubscription<QuerySnapshot<Map<String, dynamic>>>
   _listingSubscription;
+
+  Future<void> _writeSecurityEvent({
+    required String action,
+    required String targetId,
+    required String result,
+    String? details,
+  }) async {
+    final user = _auth.currentUser;
+    if (user == null) return;
+    try {
+      final event = <String, Object>{
+        'user_uid': user.uid,
+        'user_role': await _securityRoleForUser(user.uid),
+        'action': action,
+        'target_id': targetId,
+        'result': result,
+        'created_at': FieldValue.serverTimestamp(),
+      };
+      if (details != null) event['details'] = details;
+      await _firestore.collection('security_events').add(event);
+    } on FirebaseException {
+      // Authentication and authorization must not fail solely because audit
+      // logging is temporarily unavailable.
+    }
+  }
+
+  Future<String> _securityRoleForUser(String uid) async {
+    try {
+      final document = await _userDocument(_auth.currentUser!).get();
+      final role = document.data()?['role'];
+      return role is String && ['Buyer', 'Vendor', 'Admin'].contains(role)
+          ? role
+          : 'Buyer';
+    } on FirebaseException {
+      return 'Buyer';
+    }
+  }
 
   Future<void> _publishListing(
     DocumentSnapshot<Map<String, dynamic>> document,
@@ -117,6 +155,15 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
 
   @override
   Future<MarketplaceAccount> signIn(MarketplaceCredentials credentials) async {
+    if (!isValidEmail(credentials.email) ||
+        credentials.password.isEmpty ||
+        credentials.password.length > 128 ||
+        !const ['Buyer', 'Vendor'].contains(credentials.role)) {
+      throw const MarketplaceApiException(
+        'Enter valid account credentials.',
+        statusCode: 400,
+      );
+    }
     try {
       final result = await _auth.signInWithEmailAndPassword(
         email: credentials.email.trim(),
@@ -164,6 +211,11 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         await _writeVendorPublicProfile(account);
       }
       super.setAuthenticatedAccount(account);
+      await _writeSecurityEvent(
+        action: 'successful_sign_in',
+        targetId: account.id,
+        result: 'success',
+      );
       return account;
     } on FirebaseAuthException catch (error) {
       throw MarketplaceApiException(_authErrorMessage(error));
@@ -179,6 +231,24 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
   Future<MarketplaceAccount> register(
     MarketplaceCredentials credentials,
   ) async {
+    if (!isValidEmail(credentials.email)) {
+      throw const MarketplaceApiException(
+        'Enter a valid email address.',
+        statusCode: 400,
+      );
+    }
+    if (!isStrongPassword(credentials.password)) {
+      throw const MarketplaceApiException(
+        'Use 8-128 characters with uppercase, lowercase, and a number.',
+        statusCode: 400,
+      );
+    }
+    if (!const ['Buyer', 'Vendor'].contains(credentials.role)) {
+      throw const MarketplaceApiException(
+        'Select a valid account type.',
+        statusCode: 400,
+      );
+    }
     try {
       final result = await _auth.createUserWithEmailAndPassword(
         email: credentials.email.trim(),
@@ -195,6 +265,11 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
       await _userDocument(user).set(_accountData(account));
       await user.sendEmailVerification();
       super.setAuthenticatedAccount(account);
+      await _writeSecurityEvent(
+        action: 'account_created',
+        targetId: account.id,
+        result: 'success',
+      );
       return account;
     } on FirebaseAuthException catch (error) {
       throw MarketplaceApiException(_authErrorMessage(error));
@@ -274,15 +349,72 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
 
   @override
   Future<void> requestPasswordReset(String email) async {
+    final normalizedEmail = email.trim();
+    if (!isValidEmail(normalizedEmail)) {
+      throw const MarketplaceApiException(
+        'Enter a valid email address.',
+        statusCode: 400,
+      );
+    }
     try {
-      await _auth.sendPasswordResetEmail(email: email.trim());
+      await _auth.sendPasswordResetEmail(email: normalizedEmail);
+      await _writeSecurityEvent(
+        action: 'password_reset_requested',
+        targetId: _auth.currentUser?.uid ?? 'unknown',
+        result: 'success',
+      );
     } on FirebaseAuthException catch (error) {
       throw MarketplaceApiException(_authErrorMessage(error));
     }
   }
 
   @override
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final user = _auth.currentUser;
+    final email = user?.email?.trim();
+    if (user == null || email == null || email.isEmpty) {
+      throw const MarketplaceApiException(
+        'Sign in again before changing your password.',
+      );
+    }
+    if (!isStrongPassword(newPassword)) {
+      throw const MarketplaceApiException(
+        'Use 8-128 characters with uppercase, lowercase, and a number.',
+      );
+    }
+    try {
+      final credential = EmailAuthProvider.credential(
+        email: email,
+        password: currentPassword,
+      );
+      await user.reauthenticateWithCredential(credential);
+      await user.updatePassword(newPassword);
+      await user.reload();
+      await user.getIdToken(true);
+      await _writeSecurityEvent(
+        action: 'password_changed',
+        targetId: user.uid,
+        result: 'success',
+      );
+    } on FirebaseAuthException catch (error) {
+      throw MarketplaceApiException(_authErrorMessage(error));
+    } on FirebaseException catch (error) {
+      throw MarketplaceApiException(
+        'Could not change the password: ${error.message ?? error.code}',
+      );
+    }
+  }
+
+  @override
   Future<void> signOut() async {
+    await _writeSecurityEvent(
+      action: 'secure_sign_out',
+      targetId: _auth.currentUser?.uid ?? 'unknown',
+      result: 'success',
+    );
     await super.signOut();
     try {
       await _auth.signOut();
@@ -575,6 +707,39 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     } on FirebaseException catch (error) {
       throw MarketplaceApiException(
         'Could not submit the report: ${error.message ?? error.code}',
+      );
+    }
+  }
+
+  @override
+  Future<void> submitSecurityReport({
+    required String category,
+    required String details,
+  }) async {
+    final reporter = await _requireMessagingAccount();
+    final normalizedCategory = category.trim();
+    final normalizedDetails = details.trim();
+    if (normalizedCategory.isEmpty ||
+        normalizedDetails.isEmpty ||
+        normalizedDetails.length > 2000) {
+      throw const MarketplaceApiException(
+        'Choose a category and enter details up to 2,000 characters.',
+      );
+    }
+    try {
+      await _firestore.collection('marketplace_reports').add({
+        'reporter_uid': reporter.id,
+        'reporter_email': _auth.currentUser?.email ?? reporter.email,
+        'target_type': 'security',
+        'target_id': 'application',
+        'reason': normalizedCategory,
+        'details': normalizedDetails,
+        'status': 'pending',
+        'created_at': FieldValue.serverTimestamp(),
+      });
+    } on FirebaseException catch (error) {
+      throw MarketplaceApiException(
+        'Could not submit the security report: ${error.message ?? error.code}',
       );
     }
   }

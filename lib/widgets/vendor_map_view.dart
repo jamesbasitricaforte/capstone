@@ -120,14 +120,12 @@ class VendorMapView extends StatelessWidget {
               ),
             ],
           ),
-        RichAttributionWidget(
-          alignment: AttributionAlignment.bottomRight,
-          attributions: [
-            TextSourceAttribution(
-              'OpenStreetMap contributors',
-              onTap: _openOpenStreetMapCopyright,
-            ),
-          ],
+        ExpandableAttributionLayer(
+          alignment: Alignment.bottomRight,
+          expandedBuilder: (context) => TextButton(
+            onPressed: _openOpenStreetMapCopyright,
+            child: const Text('OpenStreetMap contributors'),
+          ),
         ),
       ],
     );

@@ -2,7 +2,23 @@ import 'dart:typed_data';
 
 bool isHostedMediaUrl(String value) {
   final uri = Uri.tryParse(value.trim());
-  return uri != null && uri.scheme == 'https' && uri.host.isNotEmpty;
+  if (uri == null ||
+      uri.scheme != 'https' ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
+    return false;
+  }
+  final host = uri.host.toLowerCase();
+  if (host == 'localhost' ||
+      host == '127.0.0.1' ||
+      host == '::1' ||
+      host.endsWith('.local') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      RegExp(r'^172\.(1[6-9]|2[0-9]|3[0-1])\.').hasMatch(host)) {
+    return false;
+  }
+  return true;
 }
 
 class ListingMediaAsset {

@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:project_rescue/data/firestore_image_compressor.dart';
 import 'package:project_rescue/models/produce_listing.dart';
+import 'package:project_rescue/data/security_validation.dart';
 
 void main() {
   test('hosted image URLs must use HTTPS and include a host', () {
@@ -12,6 +13,19 @@ void main() {
     expect(isHostedMediaUrl('http://images.example.test/photo.jpg'), isFalse);
     expect(isHostedMediaUrl('file:///photo.jpg'), isFalse);
     expect(isHostedMediaUrl('https://'), isFalse);
+    expect(isHostedMediaUrl('https://user@images.example.test/photo.jpg'), isFalse);
+    expect(isHostedMediaUrl('https://127.0.0.1/photo.jpg'), isFalse);
+    expect(isHostedMediaUrl('https://192.168.1.20/photo.jpg'), isFalse);
+  });
+
+  test('input validation rejects unsafe text, weak passwords, and bad files', () {
+    expect(isValidEmail('buyer@example.com'), isTrue);
+    expect(isValidEmail('not-an-email'), isFalse);
+    expect(isStrongPassword('StrongPass1'), isTrue);
+    expect(isStrongPassword('password'), isFalse);
+    expect(containsUnsafeText('<script>alert(1)</script>'), isTrue);
+    expect(containsUnsafeText('Fresh tomatoes from my farm'), isFalse);
+    expect(hasSupportedImageSignature(Uint8List.fromList([0x4D, 0x5A])), isFalse);
   });
 
   test('Firestore image bytes are restored when reading a listing', () {

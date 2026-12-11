@@ -14,9 +14,10 @@ flutter run
 ```
 
 Enable Email/Password in Firebase Authentication and configure Firestore for
-the existing Firebase project. The app uses the existing Firebase
-initialization and `firebase_options.dart`. Firebase Auth registrations send an
-email verification link; Admin access requires that verified email.
+the `new-project-c0fa2` Firebase project. Android and Web are configured with
+their registered Firebase app IDs in `google-services.json` and
+`lib/firebase_options.dart`. Firebase Auth registrations send an email
+verification link; Admin access requires that verified email.
 
 ## Admin access and security
 
@@ -88,6 +89,56 @@ and transaction fields and remain read-only to Admin clients. The deployed
 `firestore.rules` and `firestore.indexes.json` are part of the security and
 query implementation; deploy them together.
 
+## Firebase project and data migration
+
+The configured Firebase project is `new-project-c0fa2`. No Firebase data
+migration or remote deployment is performed by local app configuration changes.
+
+## Added security controls
+
+- Android Firebase requests use Firebase App Check with Play Integrity in
+  release builds and the debug provider in debug builds. Register the debug
+  token only in Firebase Console for development; never ship a debug token.
+- Android release builds disable cleartext network traffic, and Android OS
+  app-data backups are disabled.
+- Android release builds require a private signing key from
+  `android/key.properties`; that file is excluded from Git. Do not distribute
+  release builds signed with the debug key.
+- Signed-in users can change a password only after re-authenticating with the
+  current password. The operation is performed through Firebase Authentication.
+- The Profile page includes Security and Privacy guidance and a security
+  incident report form. Reports are stored in `marketplace_reports` with
+  `target_type: "security"` and are visible only to the reporter and Admin.
+- Successful sign-in, account creation, sign-out, and password-change events
+  are written to `security_events`. The collection is append-only and is
+  readable only by the Admin allowlist.
+- Authentication state changes and app resume checks restore or revoke the
+  local session when Firebase signs an account out or the profile becomes
+  suspended.
+
+## Manual Firebase configuration and recovery
+
+- Register the Android app in Firebase App Check, configure Play Integrity,
+  add the release signing certificate SHA-256 fingerprint, and register the
+  development debug token separately. After confirming valid tokens in
+  monitoring, enable enforcement for Firestore and other used Firebase
+  services. Enforcement is a Firebase Console setting; app code alone does not
+  turn it on. The web app needs its own valid Firebase web-app registration and
+  App Check provider before enforcement can safely cover web clients.
+- Create `android/key.properties` locally with `storeFile`, `storePassword`,
+  `keyAlias`, and `keyPassword` for the private release keystore. Keep both
+  the keystore and properties file out of Git and restrict access to them.
+- Enable scheduled Firestore backups in Firebase Console/Google Cloud only if
+  the required billing plan and retention policy are acceptable. A realistic
+  baseline is a daily export retained for at least 30 days, followed by periodic
+  restore tests in a separate project or emulator.
+- Restrict backup credentials and exported files to project administrators.
+  Verify exports by restoring a copy and comparing document counts, user
+  ownership fields, listing IDs, order IDs, and report IDs.
+- The Node.js sources in `functions/` are not configured in `firebase.json`.
+  Deploy or remove them only after deciding whether custom-claim-based Admin
+  authorization will replace or supplement the current verified-email allowlist.
+
 ## Build and verification
 
 ```powershell
@@ -100,6 +151,27 @@ Run the Firestore Rules emulator tests from CMD or PowerShell:
 ```cmd
 firebase emulators:exec --project demo-local-vendor-marketplace --only firestore "npm --prefix functions run test:rules"
 ```
+
+### Voice calls
+
+Voice calls use `flutter_webrtc` with WebRTC signaling carried over Firestore:
+the caller stores an SDP `offer` on `calls/{callId}`, the receiver stores the
+`answer`, and both sides exchange ICE candidates through the
+`callerCandidates` and `receiverCandidates` sub-collections. Calls connect
+directly peer-to-peer when the network allows it. For mobile data or strict
+carrier NAT, configure a TURN relay at build time:
+
+```powershell
+flutter run ^
+  --dart-define=VOICE_TURN_URL=turn:turn.example.com:3478 ^
+  --dart-define=VOICE_TURN_USERNAME=user ^
+  --dart-define=VOICE_TURN_CREDENTIAL=secret
+```
+
+`VOICE_TURN_USERNAME` and `VOICE_TURN_CREDENTIAL` are optional. Without
+`VOICE_TURN_URL`, only the built-in STUN servers are used. Both participants
+must be signed in and allow microphone access; on Android the app also declares
+the Bluetooth permissions needed to route call audio to a headset.
 
 ## Manual checks
 

@@ -24,7 +24,7 @@ class DefaultFirebaseOptions {
         return android;
       default:
         throw UnsupportedError(
-          'DefaultFirebaseOptions are configured for Android and web only.',
+          'DefaultFirebaseOptions are configured for Android and web.',
         );
     }
   }

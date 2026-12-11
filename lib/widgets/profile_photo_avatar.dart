@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../theme/app_theme.dart';
+import '../models/produce_listing.dart';
 
 class ProfilePhotoAvatar extends StatelessWidget {
   const ProfilePhotoAvatar({
@@ -25,7 +26,8 @@ class ProfilePhotoAvatar extends StatelessWidget {
     ImageProvider<Object>? image;
     if (photoBytes?.isNotEmpty == true) {
       image = MemoryImage(photoBytes!);
-    } else if (photoUrl?.trim().isNotEmpty == true) {
+    } else if (photoUrl?.trim().isNotEmpty == true &&
+        isHostedMediaUrl(photoUrl!)) {
       image = NetworkImage(photoUrl!);
     }
     return CircleAvatar(

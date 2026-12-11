@@ -13,6 +13,7 @@ const {
   setDoc,
   updateDoc,
   serverTimestamp,
+  Timestamp,
   writeBatch,
 } = require("firebase/firestore");
 
@@ -74,6 +75,24 @@ test.beforeEach(async () => {
         reporter_uid: "buyer-1",
         status: "pending",
       }),
+      setDoc(
+        doc(firestore, "marketplace_conversations/pair:buyer-1:vendor-1"),
+        {
+          listing_id: "listing-1",
+          listing_name: "Produce",
+          buyer_uid: "buyer-1",
+          vendor_uid: "vendor-1",
+          buyer_label: "Buyer",
+          vendor_label: "Vendor",
+          buyer_photo_url: null,
+          vendor_photo_url: null,
+          buyer_photo_bytes: null,
+          vendor_photo_bytes: null,
+          last_message: "",
+          hidden_by: [],
+          updated_at: serverTimestamp(),
+        },
+      ),
       setDoc(doc(firestore, "admin_notifications/notification-1"), {
         read: false,
       }),
@@ -259,6 +278,49 @@ test("Super Admin can only update notification read state", async () => {
   );
 });
 
+test("security reports and audit events are privacy protected", async () => {
+  const buyer = environment.authenticatedContext("buyer-1", {
+    email: "buyer@example.com",
+  }).firestore();
+  await assertSucceeds(
+    setDoc(doc(buyer, "marketplace_reports/security-1"), {
+      reporter_uid: "buyer-1",
+      reporter_email: "buyer@example.com",
+      target_type: "security",
+      target_id: "application",
+      reason: "Suspicious account access",
+      details: "I found an account using my old login.",
+      status: "pending",
+      created_at: serverTimestamp(),
+    }),
+  );
+  await assertSucceeds(
+    setDoc(doc(buyer, "security_events/event-1"), {
+      user_uid: "buyer-1",
+      user_role: "Buyer",
+      action: "password_changed",
+      target_id: "buyer-1",
+      result: "success",
+      created_at: serverTimestamp(),
+    }),
+  );
+  await assertFails(
+    updateDoc(doc(buyer, "security_events/event-1"), {
+      result: "blocked",
+    }),
+  );
+  await assertFails(
+    getDoc(doc(buyer, "security_events/event-1")),
+  );
+
+  const admin = environment.authenticatedContext("admin-1", {
+    email: "jamesbasitricaforte@gmail.com",
+    email_verified: true,
+  }).firestore();
+  await assertSucceeds(getDoc(doc(admin, "security_events/event-1")));
+  await assertSucceeds(getDoc(doc(admin, "marketplace_reports/security-1")));
+});
+
 test("buyers and vendors cannot modify admin records or protected roles", async () => {
   const buyer = environment.authenticatedContext("buyer-1").firestore();
   await assertFails(
@@ -296,6 +358,120 @@ test("buyers and vendors cannot modify admin records or protected roles", async 
   await assertFails(
     updateDoc(doc(admin, "marketplace_transactions/order-1"), {
       total: 999,
+    }),
+  );
+});
+
+test("voice calls become accept-ready only after an offer is written", async () => {
+  const caller = environment.authenticatedContext("buyer-1").firestore();
+  const receiver = environment.authenticatedContext("vendor-1").firestore();
+  const callReference = doc(caller, "calls/call-1");
+
+  await assertSucceeds(
+    setDoc(callReference, {
+      callId: "call-1",
+      conversationId: "pair:buyer-1:vendor-1",
+      callerId: "buyer-1",
+      callerName: "Buyer",
+      callerPhoto: null,
+      receiverId: "vendor-1",
+      receiverName: "Vendor",
+      receiverPhoto: null,
+      callType: "voice",
+      status: "calling",
+      offer: null,
+      answer: null,
+      createdAt: serverTimestamp(),
+      acceptedAt: null,
+      connectedAt: null,
+      endedAt: null,
+      endedBy: null,
+      updatedAt: serverTimestamp(),
+    }),
+  );
+
+  await assertFails(
+    updateDoc(doc(receiver, "calls/call-1"), {
+      status: "accepted",
+      acceptedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+  );
+
+  await assertSucceeds(
+    updateDoc(callReference, {
+      status: "ringing",
+      offer: { type: "offer", sdp: "test-offer-sdp" },
+      updatedAt: serverTimestamp(),
+    }),
+  );
+  await assertSucceeds(
+    updateDoc(doc(receiver, "calls/call-1"), {
+      status: "accepted",
+      acceptedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+  );
+  await assertFails(
+    updateDoc(doc(caller, "calls/call-1"), {
+      status: "missed",
+      endedAt: serverTimestamp(),
+      endedBy: "buyer-1",
+      updatedAt: serverTimestamp(),
+    }),
+  );
+  await assertSucceeds(
+    setDoc(doc(caller, "calls/call-1/callerCandidates/candidate-1"), {
+      candidate: "candidate:1 1 UDP 1 192.0.2.1 12345 typ host",
+      sdpMid: "audio",
+      sdpMLineIndex: 0,
+      createdAt: serverTimestamp(),
+    }),
+  );
+  await assertSucceeds(
+    updateDoc(doc(receiver, "calls/call-1"), {
+      status: "connecting",
+      answer: { type: "answer", sdp: "test-answer-sdp" },
+      updatedAt: serverTimestamp(),
+    }),
+  );
+  await assertSucceeds(
+    setDoc(doc(receiver, "calls/call-1/receiverCandidates/candidate-1"), {
+      candidate: "candidate:2 1 UDP 1 192.0.2.2 12346 typ host",
+      sdpMid: "audio",
+      sdpMLineIndex: 0,
+      createdAt: serverTimestamp(),
+    }),
+  );
+  await assertSucceeds(
+    updateDoc(doc(caller, "calls/call-1"), {
+      status: "connected",
+      connectedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+  );
+  const unauthorized = environment.authenticatedContext("other-user").firestore();
+  await assertFails(getDoc(doc(unauthorized, "calls/call-1")));
+  await assertFails(
+    updateDoc(doc(receiver, "calls/call-1"), {
+      status: "ended",
+      endedAt: serverTimestamp(),
+      endedBy: "buyer-1",
+      updatedAt: serverTimestamp(),
+    }),
+  );
+  await assertSucceeds(
+    updateDoc(doc(caller, "calls/call-1"), {
+      status: "ended",
+      endedAt: serverTimestamp(),
+      endedBy: "buyer-1",
+      durationSeconds: 30,
+      updatedAt: serverTimestamp(),
+    }),
+  );
+  await assertFails(
+    updateDoc(doc(receiver, "calls/call-1"), {
+      callerId: "vendor-1",
     }),
   );
 });

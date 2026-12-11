@@ -1,13 +1,15 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, kDebugMode, kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'data/firestore_image_compressor.dart';
+import 'data/security_validation.dart';
 import 'data/admin_authorization.dart';
 import 'data/marketplace_repository.dart';
 import 'data/firebase_marketplace_repository.dart';
@@ -26,6 +28,9 @@ import 'widgets/marketplace_messages_page.dart';
 import 'widgets/profile_photo_avatar.dart';
 import 'widgets/vendor_locations_page.dart';
 import 'widgets/vendor_store_page.dart';
+import 'widgets/voice_call_screen.dart';
+import 'data/voice_call_service.dart';
+import 'models/voice_call.dart';
 import 'theme/app_theme.dart';
 
 import 'package:firebase_core/firebase_core.dart';
@@ -45,6 +50,7 @@ const _line = AppColors.outline;
 const _softGreen = AppColors.secondary;
 const _accent = AppColors.accent;
 const _heroProduceImageAsset = 'assets/images/produce_market_hero.jpg';
+const _recaptchaV3SiteKey = String.fromEnvironment('RECAPTCHA_V3_SITE_KEY');
 const _homeBackgroundImageUrl =
     'https://images.unsplash.com/photo-1542838132-92c53300491e?crop=entropy&cs=tinysrgb&fit=crop&fm=jpg&q=85&w=2000';
 
@@ -52,6 +58,19 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  if (kIsWeb) {
+    if (_recaptchaV3SiteKey.isNotEmpty) {
+      await FirebaseAppCheck.instance.activate(
+        providerWeb: ReCaptchaV3Provider(_recaptchaV3SiteKey),
+      );
+    }
+  } else {
+    await FirebaseAppCheck.instance.activate(
+      providerAndroid: kDebugMode
+          ? const AndroidDebugProvider()
+          : const AndroidPlayIntegrityProvider(),
+    );
+  }
 
   runApp(const MyApp());
 }
@@ -153,6 +172,10 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
   late final StreamSubscription<String> _notificationRemovalSubscription;
   StreamSubscription<MarketplaceNotification>? _vendorNotificationSubscription;
   StreamSubscription<List<MarketplaceConversation>>? _conversationSubscription;
+  StreamSubscription<VoiceCall>? _incomingCallSubscription;
+  StreamSubscription<User?>? _authSubscription;
+  VoiceCallService? _voiceCallService;
+  final Set<String> _incomingCallScreenIds = {};
   List<ProduceListing> _listings = [];
   final Map<String, VendorStoreProfile> _vendorStoreProfiles = {};
   List<ProduceListing> _nearbyListings = [];
@@ -226,6 +249,9 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
     _deviceLocationService =
         widget.deviceLocationService ?? const GeolocatorDeviceLocationService();
     _reverseGeocoder = widget.reverseGeocoder ?? NominatimReverseGeocoder();
+    if (Firebase.apps.isNotEmpty && _service.supportsRemoteListings) {
+      _voiceCallService = VoiceCallService();
+    }
     _listingSubscription = _service.listingUpdates.listen(
       (listing) {
         if (!mounted) return;
@@ -300,28 +326,67 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         _unreadNotificationIds.remove(notificationId);
       });
     });
+    if (Firebase.apps.isNotEmpty) {
+      _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
+        user,
+      ) {
+        if (!mounted) return;
+        if (user != null) {
+          _watchIncomingCalls();
+        } else if (_signedInRole != null) {
+          unawaited(_handleExternalSignOut());
+        }
+      });
+    }
     _initialize();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      return;
+      unawaited(_restoreAfterResume());
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _authSubscription?.cancel();
     _listingSubscription.cancel();
     _listingRemovalSubscription.cancel();
     _notificationSubscription.cancel();
     _notificationRemovalSubscription.cancel();
     _vendorNotificationSubscription?.cancel();
     _conversationSubscription?.cancel();
+    _incomingCallSubscription?.cancel();
+    _voiceCallService?.dispose();
     _searchController.dispose();
     _service.dispose();
     super.dispose();
+  }
+
+  Future<void> _handleExternalSignOut() async {
+    if (!mounted) return;
+    await _signOut();
+  }
+
+  Future<void> _restoreAfterResume() async {
+    if (!mounted || Firebase.apps.isEmpty) return;
+    final account = await _service.restoreSession();
+    if (!mounted) return;
+    if (account == null && _signedInRole != null) {
+      await _signOut();
+      return;
+    }
+    if (account != null) {
+      setState(() {
+        _signedInRole = account.role;
+        _signedInEmail = account.email;
+        _signedInUserId = account.id;
+        _signedInAccount = account;
+        _signedInVendorAccount = account.role == 'Vendor' ? account : null;
+      });
+    }
   }
 
   Future<void> _initialize() async {
@@ -470,6 +535,17 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
 
   String _vendorIdForListing(ProduceListing listing) =>
       listing.ownerUid ?? listing.ownerEmail ?? listing.vendor;
+
+  bool _ownsListing(ProduceListing listing) {
+    if (listing.isMine) return true;
+    final userId = _signedInUserId;
+    if (userId != null && listing.ownerUid == userId) return true;
+    final email = _signedInEmail?.trim().toLowerCase();
+    return email != null && listing.ownerEmail?.trim().toLowerCase() == email;
+  }
+
+  bool _canManageListing(ProduceListing listing) =>
+      _signedInRole == 'Vendor' && _ownsListing(listing);
 
   List<ProduceListing> get _visibleListings {
     final query = _query.trim().toLowerCase();
@@ -1021,7 +1097,11 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
 
   void _watchVendorNotifications() {
     _vendorNotificationSubscription?.cancel();
-    if (!_service.supportsRemoteListings || _signedInRole != 'Vendor') return;
+    if (!_service.supportsRemoteListings ||
+        _signedInRole != 'Vendor' ||
+        _signedInAccount?.vendorApprovalStatus != 'approved') {
+      return;
+    }
     try {
       _vendorNotificationSubscription = _service
           .watchVendorNotifications()
@@ -1092,6 +1172,7 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         repository: _service,
         conversation: conversation,
         currentUserId: userId,
+        voiceCallService: _voiceCallService,
       ),
     );
     if (mounted) await _loadConversations();
@@ -1147,7 +1228,7 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
       if (files.isEmpty) return;
       final file = files.single;
       final imageBytes = await file.readAsBytes();
-      if (imageBytes.isEmpty) {
+      if (imageBytes.isEmpty || !hasSupportedImageSignature(imageBytes)) {
         throw const FormatException('Choose a valid image.');
       }
       final compressedBytes = await compute(
@@ -1182,6 +1263,42 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         SnackBar(content: Text('Could not save profile photo: $error')),
       );
     }
+  }
+
+  void _watchIncomingCalls() {
+    _incomingCallSubscription?.cancel();
+    final voiceCallService = _voiceCallService;
+    if (voiceCallService == null) return;
+    _incomingCallSubscription = voiceCallService.watchIncomingCalls().listen(
+      (call) {
+        if (!mounted || _incomingCallScreenIds.contains(call.id)) {
+          return;
+        }
+        if (voiceCallService.hasActiveCall) {
+          // The receiver is already busy, so reject the new call instead of
+          // leaving the caller ringing until the timeout.
+          unawaited(voiceCallService.declineCall(call));
+          return;
+        }
+        _incomingCallScreenIds.add(call.id);
+        unawaited(
+          VoiceCallScreen.showIncoming(
+            context: context,
+            service: voiceCallService,
+            call: call,
+            currentUserId: call.receiverId,
+          ).whenComplete(() {
+            _incomingCallScreenIds.remove(call.id);
+          }),
+        );
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not monitor incoming calls: $error')),
+        );
+      },
+    );
   }
 
   Future<void> _startConversation({
@@ -1290,8 +1407,58 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
     }
   }
 
+  Future<void> _changePassword() async {
+    if (_signedInRole == null) return;
+    final result = await showDialog<_PasswordChangeResult>(
+      context: context,
+      builder: (_) => const _ChangePasswordDialog(),
+    );
+    if (result == null || !mounted) return;
+    try {
+      await _service.changePassword(
+        currentPassword: result.currentPassword,
+        newPassword: result.newPassword,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Password changed successfully.')),
+      );
+    } on MarketplaceApiException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error.message)));
+    }
+  }
+
+  Future<void> _submitSecurityReport() async {
+    if (_signedInRole == null) return;
+    final result = await showDialog<_SecurityReportDraft>(
+      context: context,
+      builder: (_) => const _SecurityReportDialog(),
+    );
+    if (result == null || !mounted) return;
+    try {
+      await _service.submitSecurityReport(
+        category: result.category,
+        details: result.details,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Your security report was submitted for review.'),
+        ),
+      );
+    } on MarketplaceApiException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error.message)));
+    }
+  }
+
   Future<void> _signOut() async {
     final signOut = _service.signOut();
+    _incomingCallSubscription?.cancel();
+    _incomingCallSubscription = null;
     _conversationSubscription?.cancel();
     _conversationSubscription = null;
     _vendorNotificationSubscription?.cancel();
@@ -1313,6 +1480,7 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
       _conversations = [];
       _readConversationUpdatedAt.clear();
       _unreadNotificationIds.clear();
+      _incomingCallScreenIds.clear();
       _vendorOrdersError = null;
       _isLoadingVendorOrders = false;
       _savedListingIds.clear();
@@ -1332,9 +1500,11 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          signOutError == null
-              ? 'You have been signed out.'
-              : 'Signed out locally, but the server sign-out failed: $signOutError',
+          [
+            signOutError == null
+                ? 'You have been signed out.'
+                : 'Signed out locally, but Firebase sign-out failed.',
+          ].join(' '),
         ),
       ),
     );
@@ -1628,11 +1798,11 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
   }
 
   Future<void> _deleteVendorListing(ProduceListing listing) async {
-    if (_signedInRole != 'Vendor' || _signedInEmail == null) {
+    if (!_canManageListing(listing)) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Sign in with a vendor account to delete listings.'),
+            content: Text('You can only delete your own listings.'),
           ),
         );
       }
@@ -1732,10 +1902,7 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         listing: listing,
         availableQuantity: _service.availableQuantity(listing),
         trustSummary: trust,
-        canPurchase:
-            _signedInRole != 'Vendor' ||
-            (listing.ownerUid != _signedInUserId &&
-                listing.ownerEmail != _signedInEmail),
+        canPurchase: _signedInRole != 'Vendor' || !_ownsListing(listing),
         canReviewStore: _signedInRole == 'Buyer',
         currentBuyerId: _signedInUserId,
         currentBuyerEmail: _signedInEmail,
@@ -2412,6 +2579,7 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         onOpenConversation: _openConversation,
         onDeleteConversation: _deleteConversation,
         deletingConversationIds: _deletingConversationIds,
+        callHistoryStream: _voiceCallService?.watchCallHistory(),
       );
     }
     if (_section == _Section.transactions) {
@@ -2474,6 +2642,8 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         vendorAccount: _signedInVendorAccount,
         onSignIn: () => _showSignIn(),
         onVendorSignIn: () => _showSignIn(initialAccountType: 'Vendor'),
+        onChangePassword: _changePassword,
+        onSubmitSecurityReport: _submitSecurityReport,
         onSignOut: _signOut,
         vendorVerificationStatus: _vendorVerificationStatus,
         vendorTrustSummary: _vendorTrustSummary,
@@ -2658,16 +2828,14 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
                 )
               else if (_nearbyError == null)
                 ..._nearbyListings.map((listing) {
-                  final vendorCanManage =
-                      _signedInRole == 'Vendor' &&
-                      (listing.isMine || listing.ownerEmail == _signedInEmail);
+                  final vendorCanManage = _canManageListing(listing);
                   final vendorProfile =
                       _vendorStoreProfiles[_vendorIdForListing(listing)];
                   return Padding(
                     padding: const EdgeInsets.symmetric(vertical: 8),
                     child: _ProduceCard(
                       listing: listing,
-                      canDelete: _signedInRole == 'Vendor',
+                      canDelete: vendorCanManage,
                       canRepost: vendorCanManage,
                       canSave:
                           _signedInRole == null || _signedInRole == 'Buyer',
@@ -2690,169 +2858,15 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
   }
 
   Widget _buildExplorePage() {
-    final displayName = _signedInRole == 'Vendor'
-        ? _signedInVendorAccount?.companyName
-        : _signedInAccount?.fullName;
-    final greetingName = displayName?.trim().isNotEmpty == true
-        ? displayName!.trim()
-        : _signedInRole == null
-        ? 'neighbor'
-        : _signedInRole!.toLowerCase();
-    final featuredListings = _visibleListings.take(4).toList();
-
     return ListView(
       padding: EdgeInsets.zero,
       children: [
-        const _HeroSection(),
-        Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1120),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 28, 20, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Welcome, $greetingName',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleLarge
-                        ?.copyWith(fontSize: 22, color: _deepForest),
-                  ),
-                  const SizedBox(height: 5),
-                  const Text(
-                    'Find something fresh from your local market.',
-                    style: TextStyle(color: _muted),
-                  ),
-                  const SizedBox(height: 18),
-                  TextField(
-                    controller: _searchController,
-                    textInputAction: TextInputAction.search,
-                    onChanged: (value) => setState(() => _query = value),
-                    onSubmitted: (_) => _setSection(_Section.market),
-                    decoration: InputDecoration(
-                      hintText: 'Search produce, category, or vendor',
-                      prefixIcon: const Icon(Icons.search),
-                      suffixIcon: _query.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: 'Clear search',
-                              onPressed: () {
-                                _searchController.clear();
-                                setState(() => _query = '');
-                              },
-                              icon: const Icon(Icons.close),
-                            ),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (final category in const [
-                          'All produce',
-                          'Vegetables',
-                          'Fruits',
-                        ])
-                          Padding(
-                            padding: const EdgeInsets.only(right: 8),
-                            child: ChoiceChip(
-                              label: Text(category),
-                              selected: _category == category,
-                              onSelected: (_) {
-                                setState(() {
-                                  _category = category;
-                                  _section = _Section.market;
-                                });
-                              },
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 22),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Fresh picks for you',
-                          style: Theme.of(context).textTheme.titleLarge,
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: () => _setSection(_Section.market),
-                        child: const Text('See all'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  if (_isLoading)
-                    const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(20),
-                        child: CircularProgressIndicator(),
-                      ),
-                    )
-                  else if (featuredListings.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 14),
-                      child: Text(
-                        'New local listings will appear here.',
-                        style: TextStyle(color: _muted),
-                      ),
-                    )
-                  else
-                    LayoutBuilder(
-                      builder: (context, constraints) {
-                        final columns = constraints.maxWidth >= 760 ? 2 : 1;
-                        const gap = 14.0;
-                        final cardWidth =
-                            (constraints.maxWidth - gap * (columns - 1)) /
-                            columns;
-                        return Wrap(
-                          spacing: gap,
-                          runSpacing: gap,
-                          children: featuredListings.map((listing) {
-                            final profile =
-                                _vendorStoreProfiles[_vendorIdForListing(
-                                  listing,
-                                )];
-                            final vendorCanManage =
-                                _signedInRole == 'Vendor' &&
-                                (listing.isMine ||
-                                    listing.ownerEmail == _signedInEmail);
-                            return SizedBox(
-                              width: cardWidth,
-                              child: _ProduceCard(
-                                listing: listing,
-                                canDelete: _signedInRole == 'Vendor',
-                                canRepost: vendorCanManage,
-                                canSave:
-                                    _signedInRole == null ||
-                                    _signedInRole == 'Buyer',
-                                isSaved: _savedListingIds.contains(listing.id),
-                                onDelete: () => _deleteVendorListing(listing),
-                                onRepost: () => _repostVendorListing(listing),
-                                onToggleSaved: () =>
-                                    _toggleSavedListing(listing),
-                                onView: () => _showListingDetails(listing),
-                                onOpenVendorStore: () =>
-                                    _openVendorStore(listing),
-                                vendorPhotoUrl: profile?.profilePhotoUrl,
-                                vendorPhotoBytes: profile?.profilePhotoBytes,
-                              ),
-                            );
-                          }).toList(),
-                        );
-                      },
-                    ),
-                ],
-              ),
-            ),
-          ),
+        _HeroSection(
+          onBrowseMarket: () => _setSection(_Section.market),
+          onFindNearby: () => _setSection(_Section.nearby),
         ),
         const _ExploreHighlights(),
+        const _ExploreHowItWorks(),
         if (_signedInRole != 'Vendor')
           _VendorCallout(onStartSelling: _showNewListingForm),
         const _MarketplaceFooter(),
@@ -2963,6 +2977,7 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
                           spacing: gap,
                           runSpacing: gap,
                           children: _visibleListings.map((listing) {
+                            final vendorCanManage = _canManageListing(listing);
                             final vendorProfile =
                                 _vendorStoreProfiles[_vendorIdForListing(
                                   listing,
@@ -2971,11 +2986,8 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
                               width: width,
                               child: _ProduceCard(
                                 listing: listing,
-                                canDelete: _signedInRole == 'Vendor',
-                                canRepost:
-                                    _signedInRole == 'Vendor' &&
-                                    (listing.isMine ||
-                                        listing.ownerEmail == _signedInEmail),
+                                canDelete: vendorCanManage,
+                                canRepost: vendorCanManage,
                                 canSave:
                                     _signedInRole == null ||
                                     _signedInRole == 'Buyer',
@@ -3286,7 +3298,13 @@ class _MarketplaceHeader extends StatelessWidget {
 }
 
 class _HeroSection extends StatelessWidget {
-  const _HeroSection();
+  const _HeroSection({
+    required this.onBrowseMarket,
+    required this.onFindNearby,
+  });
+
+  final VoidCallback onBrowseMarket;
+  final VoidCallback onFindNearby;
 
   @override
   Widget build(BuildContext context) {
@@ -3373,6 +3391,23 @@ class _HeroSection extends StatelessWidget {
         const Text(
           'Discover fresh fruits and vegetables from small local vendors near you. Better produce, fair prices, stronger communities.',
           style: TextStyle(fontSize: 16, color: _muted, height: 1.7),
+        ),
+        const SizedBox(height: 24),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            FilledButton.icon(
+              onPressed: onBrowseMarket,
+              icon: const Icon(Icons.storefront_outlined, size: 18),
+              label: const Text('Browse Market'),
+            ),
+            OutlinedButton.icon(
+              onPressed: onFindNearby,
+              icon: const Icon(Icons.near_me_outlined, size: 18),
+              label: const Text('Find Nearby'),
+            ),
+          ],
         ),
       ],
     );
@@ -3472,9 +3507,9 @@ class _ExploreHighlights extends StatelessWidget {
         description: 'Check each listing’s location, availability, and condition before you choose.',
       ),
       _ExploreBenefitCard(
-        icon: Icons.favorite_border,
-        title: 'Support your community',
-        description: 'Shop directly from neighborhood vendors and help local businesses grow.',
+        icon: Icons.storefront_outlined,
+        title: 'Buyers and vendors welcome',
+        description: 'Vendors can shop from other stores, but cannot purchase their own listings.',
       ),
     ];
 
@@ -3510,6 +3545,71 @@ class _ExploreHighlights extends StatelessWidget {
                           (benefit) =>
                               SizedBox(width: cardWidth, child: benefit),
                         )
+                        .toList(),
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ExploreHowItWorks extends StatelessWidget {
+  const _ExploreHowItWorks();
+
+  @override
+  Widget build(BuildContext context) {
+    const steps = [
+      _ExploreBenefitCard(
+        icon: Icons.search_outlined,
+        title: 'Browse the Market',
+        description:
+            'Compare local listings, prices, availability, and locations.',
+      ),
+      _ExploreBenefitCard(
+        icon: Icons.store_mall_directory_outlined,
+        title: 'Choose a local store',
+        description: 'Learn about vendors and explore their store profiles before choosing.',
+      ),
+      _ExploreBenefitCard(
+        icon: Icons.shopping_bag_outlined,
+        title: 'Order or reserve',
+        description: 'Choose a quantity, then arrange payment and pickup directly with the vendor.',
+      ),
+    ];
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1120),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 44),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const _SectionHeadingText(
+                eyebrow: 'HOW IT WORKS',
+                title: 'Local shopping, made simple.',
+                subtitle: 'Find what you need and connect directly with a nearby seller.',
+              ),
+              const SizedBox(height: 22),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final columns = constraints.maxWidth >= 820
+                      ? 3
+                      : constraints.maxWidth >= 540
+                      ? 2
+                      : 1;
+                  const gap = 14.0;
+                  final cardWidth =
+                      (constraints.maxWidth - gap * (columns - 1)) / columns;
+                  return Wrap(
+                    spacing: gap,
+                    runSpacing: gap,
+                    children: steps
+                        .map((step) => SizedBox(width: cardWidth, child: step))
                         .toList(),
                   );
                 },
@@ -4457,6 +4557,16 @@ class _ListingDetailsDialogState extends State<_ListingDetailsDialog> {
 
   Future<void> _openListingVideo(String url) async {
     try {
+      if (!isHostedMediaUrl(url)) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('This product video URL is not allowed.'),
+            ),
+          );
+        }
+        return;
+      }
       final opened = await launchUrl(
         Uri.parse(url),
         mode: LaunchMode.externalApplication,
@@ -5678,7 +5788,9 @@ class _NewListingDialogState extends State<_NewListingDialog> {
       if (result.isEmpty) return;
       final file = result.single;
       final bytes = await file.readAsBytes();
-      if (bytes.isEmpty || bytes.length > maxFirestoreImageBytes) {
+      if (bytes.isEmpty ||
+          bytes.length > maxFirestoreImageBytes ||
+          !hasSupportedImageSignature(bytes)) {
         if (mounted) {
           setState(() {
             _formError = bytes.isEmpty
@@ -6794,6 +6906,214 @@ class _SignInDialogState extends State<_SignInDialog> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _PasswordChangeResult {
+  const _PasswordChangeResult({
+    required this.currentPassword,
+    required this.newPassword,
+  });
+
+  final String currentPassword;
+  final String newPassword;
+}
+
+class _ChangePasswordDialog extends StatefulWidget {
+  const _ChangePasswordDialog();
+
+  @override
+  State<_ChangePasswordDialog> createState() => _ChangePasswordDialogState();
+}
+
+class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _currentPasswordController = TextEditingController();
+  final _newPasswordController = TextEditingController();
+  final _confirmationController = TextEditingController();
+
+  @override
+  void dispose() {
+    _currentPasswordController.dispose();
+    _newPasswordController.dispose();
+    _confirmationController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Change password'),
+      content: Form(
+        key: _formKey,
+        child: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: _currentPasswordController,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Current password',
+                ),
+                validator: (value) => value == null || value.isEmpty
+                    ? 'Enter your current password'
+                    : null,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _newPasswordController,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'New password'),
+                validator: (value) => value == null || value.length < 8
+                    ? 'Use at least 8 characters'
+                    : null,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _confirmationController,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Confirm new password',
+                ),
+                validator: (value) => value != _newPasswordController.text
+                    ? 'Passwords do not match'
+                    : null,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (!_formKey.currentState!.validate()) return;
+            Navigator.of(context).pop(
+              _PasswordChangeResult(
+                currentPassword: _currentPasswordController.text,
+                newPassword: _newPasswordController.text,
+              ),
+            );
+          },
+          child: const Text('Change password'),
+        ),
+      ],
+    );
+  }
+}
+
+class _SecurityReportDraft {
+  const _SecurityReportDraft({required this.category, required this.details});
+
+  final String category;
+  final String details;
+}
+
+class _SecurityReportDialog extends StatefulWidget {
+  const _SecurityReportDialog();
+
+  @override
+  State<_SecurityReportDialog> createState() => _SecurityReportDialogState();
+}
+
+class _SecurityReportDialogState extends State<_SecurityReportDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _detailsController = TextEditingController();
+  String _category = 'Suspicious account access';
+
+  @override
+  void dispose() {
+    _detailsController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Report a security problem'),
+      content: Form(
+        key: _formKey,
+        child: SizedBox(
+          width: 520,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Do not include passwords or authentication codes.',
+                style: TextStyle(color: _muted),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: _category,
+                isExpanded: true,
+                items: const [
+                  DropdownMenuItem(
+                    value: 'Suspicious account access',
+                    child: Text('Suspicious account access'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'Unauthorized activity',
+                    child: Text('Unauthorized activity'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'Privacy concern',
+                    child: Text('Privacy concern'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'Suspicious account',
+                    child: Text('Suspicious buyer or vendor account'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'Application security problem',
+                    child: Text('Application security problem'),
+                  ),
+                ],
+                onChanged: (value) =>
+                    setState(() => _category = value ?? _category),
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _detailsController,
+                minLines: 4,
+                maxLines: 8,
+                maxLength: 2000,
+                decoration: const InputDecoration(
+                  labelText: 'What happened?',
+                  alignLabelWithHint: true,
+                ),
+                validator: (value) => value == null || value.trim().isEmpty
+                    ? 'Describe the concern'
+                    : null,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (!_formKey.currentState!.validate()) return;
+            Navigator.of(context).pop(
+              _SecurityReportDraft(
+                category: _category,
+                details: _detailsController.text.trim(),
+              ),
+            );
+          },
+          child: const Text('Submit report'),
+        ),
+      ],
     );
   }
 }
@@ -8782,6 +9102,8 @@ class _ProfilePage extends StatelessWidget {
     required this.vendorAccount,
     required this.onSignIn,
     required this.onVendorSignIn,
+    required this.onChangePassword,
+    required this.onSubmitSecurityReport,
     required this.onSignOut,
     required this.vendorVerificationStatus,
     required this.vendorTrustSummary,
@@ -8800,6 +9122,8 @@ class _ProfilePage extends StatelessWidget {
   final MarketplaceAccount? vendorAccount;
   final VoidCallback onSignIn;
   final VoidCallback onVendorSignIn;
+  final VoidCallback onChangePassword;
+  final VoidCallback onSubmitSecurityReport;
   final VoidCallback onSignOut;
   final String vendorVerificationStatus;
   final VendorTrustSummary vendorTrustSummary;
@@ -8976,6 +9300,51 @@ class _ProfilePage extends StatelessWidget {
                         onPressed: onOpenMessages,
                         icon: const Icon(Icons.forum_outlined),
                         label: const Text('Messages'),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: onChangePassword,
+                        icon: const Icon(Icons.lock_reset_outlined),
+                        label: const Text('Change password'),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: onSubmitSecurityReport,
+                        icon: const Icon(Icons.report_outlined),
+                        label: const Text('Report a security problem'),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    const Card(
+                      color: Color(0xFFF4F6F0),
+                      elevation: 0,
+                      child: Padding(
+                        padding: EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Security and privacy',
+                              style: TextStyle(
+                                color: _deepForest,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            SizedBox(height: 6),
+                            Text(
+                              'Use a unique password, keep your email verified, '
+                              'never share account details, and sign out on shared devices. '
+                              'Only share the personal information needed for an order or delivery.',
+                              style: TextStyle(color: _muted, height: 1.4),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                     const SizedBox(height: 8),

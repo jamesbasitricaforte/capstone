@@ -102,6 +102,7 @@ class _NotificationFailureRepository extends InMemoryMarketplaceRepository {
 class _LiveVendorNotificationRepository extends InMemoryMarketplaceRepository {
   final StreamController<MarketplaceNotification> _notifications =
       StreamController<MarketplaceNotification>.broadcast();
+  int watchCalls = 0;
 
   @override
   bool get supportsRemoteListings => true;
@@ -110,8 +111,10 @@ class _LiveVendorNotificationRepository extends InMemoryMarketplaceRepository {
   Future<List<MarketplaceNotification>> loadNotifications() async => [];
 
   @override
-  Stream<MarketplaceNotification> watchVendorNotifications() =>
-      _notifications.stream;
+  Stream<MarketplaceNotification> watchVendorNotifications() {
+    watchCalls++;
+    return _notifications.stream;
+  }
 
   void addNotification(MarketplaceNotification notification) {
     _notifications.add(notification);
@@ -783,6 +786,7 @@ void main() {
     expect(find.text('Notification'), findsNothing);
 
     await openMarketFromExplore(tester);
+    expect(find.byTooltip('Delete listing: Fresh Tomatoes'), findsNothing);
     await tester.tap(find.text('View produce').first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Add to cart'));
@@ -905,9 +909,13 @@ void main() {
     expect(find.textContaining('Good food grows'), findsOneWidget);
     expect(find.text('Search tomatoes, mangoes, pechay...'), findsNothing);
     expect(find.text('Good food, good neighbors.'), findsOneWidget);
-    expect(find.text('Browse the market'), findsNothing);
+    expect(find.text('Browse Market'), findsOneWidget);
+    expect(find.text('Find Nearby'), findsOneWidget);
+    expect(find.text('Local shopping, made simple.'), findsOneWidget);
     expect(find.text('Open Market'), findsNothing);
-    await openMarketFromExplore(tester);
+    await tester.ensureVisible(find.text('Browse Market'));
+    await tester.tap(find.text('Browse Market'));
+    await tester.pumpAndSettle();
     expect(find.text('Search tomatoes, mangoes, pechay...'), findsOneWidget);
     expect(find.text('Fresh Tomatoes'), findsWidgets);
     expect(
@@ -1021,6 +1029,34 @@ void main() {
     expect(
       find.descendant(of: notificationButton, matching: find.text('1')),
       findsOneWidget,
+    );
+  });
+
+  testWidgets('pending vendors do not start vendor notification monitoring', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(700, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final repository = _LiveVendorNotificationRepository();
+    addTearDown(repository.dispose);
+    repository.setAuthenticatedAccount(
+      const MarketplaceAccount(
+        id: 'pending-vendor-uid',
+        role: 'Vendor',
+        email: 'pending-vendor@example.test',
+        vendorApprovalStatus: 'pending',
+      ),
+    );
+    await tester.pumpWidget(MyApp(repository: repository));
+    await tester.pumpAndSettle();
+
+    expect(repository.watchCalls, 0);
+    expect(
+      find.textContaining('Could not monitor vendor notifications'),
+      findsNothing,
     );
   });
 
@@ -1217,8 +1253,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Browse as guest'));
     await tester.pumpAndSettle();
-    expect(find.text('Search produce, category, or vendor'), findsOneWidget);
-    expect(find.text('Fresh Tomatoes'), findsOneWidget);
+    expect(find.text('Search produce, category, or vendor'), findsNothing);
+    expect(find.text('Fresh picks for you'), findsNothing);
+    expect(find.text('Fresh Tomatoes'), findsNothing);
     await openMarketFromExplore(tester);
 
     expect(
@@ -1603,6 +1640,42 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'profile exposes password, security reporting, and privacy guidance',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 2200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MyApp(repository: InMemoryMarketplaceRepository()),
+      );
+      await tester.pumpAndSettle();
+      await registerBuyer(tester);
+
+      await tester.tap(find.byTooltip('Account: Buyer'));
+      await tester.pumpAndSettle();
+      expect(find.text('Change password'), findsOneWidget);
+      expect(find.text('Report a security problem'), findsOneWidget);
+      expect(find.text('Security and privacy'), findsOneWidget);
+
+      await tester.tap(find.text('Change password'));
+      await tester.pumpAndSettle();
+      expect(find.text('Current password'), findsOneWidget);
+      expect(find.text('New password'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Report a security problem'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Do not include passwords or authentication codes.'),
+        findsOneWidget,
+      );
+    },
+  );
+
   testWidgets('profile provides a back-to-market action', (tester) async {
     tester.view.physicalSize = const Size(1280, 2200);
     tester.view.devicePixelRatio = 1;
@@ -1651,50 +1724,35 @@ void main() {
     expect(find.text('Browse as guest'), findsOneWidget);
   });
 
-  testWidgets(
-    'vendor delete button sends request to server for authorization',
-    (tester) async {
-      tester.view.physicalSize = const Size(1280, 2200);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+  testWidgets('vendors do not see delete controls for other vendors listings', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 2200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
 
-      final repository = _NonOwnerVendorRepository();
-      await tester.pumpWidget(MyApp(repository: repository));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Sign in'));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.byType(TextFormField).at(0),
-        'vendor@example.com',
-      );
-      await tester.enterText(find.byType(TextFormField).at(1), 'password123');
-      await tester.tap(find.widgetWithText(FilledButton, 'Sign in'));
-      await tester.pump(const Duration(seconds: 1));
-      await tester.pumpAndSettle();
+    final repository = _NonOwnerVendorRepository();
+    await tester.pumpWidget(MyApp(repository: repository));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byType(TextFormField).at(0),
+      'vendor@example.com',
+    );
+    await tester.enterText(find.byType(TextFormField).at(1), 'password123');
+    await tester.tap(find.widgetWithText(FilledButton, 'Sign in'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
 
-      await openMarketFromExplore(tester);
-      final deleteButton = find.byTooltip(
-        'Delete listing: Other vendor produce',
-      );
-      await tester.ensureVisible(deleteButton);
-      expect(deleteButton, findsOneWidget);
-      await tester.pump(const Duration(seconds: 5));
-      await tester.tap(deleteButton);
-      await tester.pumpAndSettle();
-
-      expect(find.text('Delete this listing?'), findsOneWidget);
-      await tester.tap(find.widgetWithText(FilledButton, 'Delete listing'));
-      await tester.pumpAndSettle();
-
-      expect(repository.removalCalls, 1);
-      expect(find.byType(SnackBar), findsOneWidget);
-      expect(
-        find.textContaining('You can only remove your own listings.'),
-        findsOneWidget,
-      );
-    },
-  );
+    await openMarketFromExplore(tester);
+    expect(
+      find.byTooltip('Delete listing: Other vendor produce'),
+      findsNothing,
+    );
+    expect(repository.removalCalls, 0);
+  });
 
   testWidgets(
     'vendor registration shows requested fields and requires a map pin',
