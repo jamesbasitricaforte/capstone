@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 
+import '../models/marketplace_trust.dart';
 import '../models/produce_listing.dart';
 import '../models/vendor_location.dart';
 import '../models/vendor_store_profile.dart';
@@ -15,12 +16,16 @@ class VendorStorePage extends StatefulWidget {
     required this.listings,
     required this.onViewListing,
     this.onMessageVendor,
+    this.trust,
+    this.onReviewStore,
   });
 
   final VendorStoreProfile profile;
   final List<ProduceListing> listings;
   final ValueChanged<ProduceListing> onViewListing;
   final VoidCallback? onMessageVendor;
+  final VendorTrustSummary? trust;
+  final Future<VendorTrustSummary?> Function()? onReviewStore;
 
   @override
   State<VendorStorePage> createState() => _VendorStorePageState();
@@ -28,6 +33,22 @@ class VendorStorePage extends StatefulWidget {
 
 class _VendorStorePageState extends State<VendorStorePage> {
   final MapController _mapController = MapController();
+  VendorTrustSummary? _trustSummary;
+
+  @override
+  void initState() {
+    super.initState();
+    _trustSummary = widget.trust;
+  }
+
+  Future<void> _reviewStore() async {
+    final onReviewStore = widget.onReviewStore;
+    if (onReviewStore == null) return;
+    final updatedTrust = await onReviewStore();
+    if (updatedTrust != null && mounted) {
+      setState(() => _trustSummary = updatedTrust);
+    }
+  }
 
   VendorLocation? get _location {
     final latitude = widget.profile.latitude;
@@ -137,6 +158,15 @@ class _VendorStorePageState extends State<VendorStorePage> {
                         color: AppColors.muted,
                         fontSize: 12,
                       ),
+                    ),
+                  ],
+                  if (_trustSummary != null) ...[
+                    const SizedBox(height: 20),
+                    _StoreReviewsSection(
+                      trust: _trustSummary!,
+                      onReviewStore: widget.onReviewStore == null
+                          ? null
+                          : () => _reviewStore(),
                     ),
                   ],
                   const SizedBox(height: 24),
@@ -313,4 +343,162 @@ class _StoreListingTile extends StatelessWidget {
       child: Icon(Icons.eco_outlined, color: AppColors.muted, size: 32),
     ),
   );
+}
+
+/// Displays a vendor store's star rating, review count, and a preview of its
+/// reviews. Anyone can read the reviews; signed-in buyers and vendors can rate
+/// the store through [onReviewStore].
+class _StoreReviewsSection extends StatelessWidget {
+  const _StoreReviewsSection({
+    required this.trust,
+    this.onReviewStore,
+  });
+
+  final VendorTrustSummary trust;
+  final VoidCallback? onReviewStore;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            _RatingStars(rating: trust.averageRating, size: 20),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${trust.averageRating.toStringAsFixed(1)} / 5',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 16,
+                    ),
+                  ),
+                  Text(
+                    '${trust.reviewCount} review${trust.reviewCount == 1 ? '' : 's'}',
+                    style: const TextStyle(color: AppColors.muted, fontSize: 13),
+                  ),
+                ],
+              ),
+            ),
+            if (onReviewStore != null)
+              OutlinedButton.icon(
+                onPressed: onReviewStore,
+                icon: const Icon(Icons.rate_review_outlined, size: 18),
+                label: const Text('Rate this store'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (trust.reviews.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 16),
+            child: Text(
+              'No reviews yet. Be the first to rate this store.',
+              style: TextStyle(color: AppColors.muted, fontSize: 13),
+            ),
+          )
+        else ...[
+          ...trust.reviews.take(3).map(
+            (review) => Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: _ReviewCard(review: review),
+            ),
+          ),
+          if (trust.reviews.length > 3)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 16),
+              child: Text(
+                'And ${1} more review(s) on the product detail page.',
+                style: TextStyle(color: AppColors.muted, fontSize: 12),
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+}
+
+class _RatingStars extends StatelessWidget {
+  const _RatingStars({required this.rating, this.size = 16});
+
+  final double rating;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: List.generate(5, (index) {
+        final filled = rating >= index + 0.5;
+        return Icon(
+          filled ? Icons.star : Icons.star_border,
+          color: AppColors.primary,
+          size: size,
+        );
+      }),
+    );
+  }
+}
+
+class _ReviewCard extends StatelessWidget {
+  const _ReviewCard({required this.review});
+
+  final MarketplaceReview review;
+
+  @override
+  Widget build(BuildContext context) {
+    final verified = review.isVerifiedPurchase
+        ? const Padding(
+            padding: EdgeInsets.only(left: 4),
+            child: Text(
+              'Verified purchase',
+              style: TextStyle(color: AppColors.primary, fontSize: 10),
+            ),
+          )
+        : const SizedBox.shrink();
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _RatingStars(rating: review.rating.toDouble(), size: 14),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    review.buyerName,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  verified,
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                review.comment,
+                style: const TextStyle(fontSize: 13, height: 1.4),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '${review.createdAt.day}/${review.createdAt.month}/${review.createdAt.year}',
+                style: const TextStyle(color: AppColors.muted, fontSize: 11),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
 }

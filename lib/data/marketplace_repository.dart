@@ -6,6 +6,7 @@ import 'package:latlong2/latlong.dart';
 import 'location_services.dart';
 import '../models/marketplace_purchase.dart';
 import '../models/marketplace_messaging.dart';
+import '../models/listing_comment.dart';
 import '../models/produce_listing.dart';
 import '../models/marketplace_trust.dart';
 import '../models/vendor_location.dart';
@@ -80,8 +81,7 @@ class MarketplaceAccount {
     profilePhotoUrl: profilePhotoUrl ?? this.profilePhotoUrl,
     profilePhotoBytes: profilePhotoBytes ?? this.profilePhotoBytes,
     vendorApprovalStatus: vendorApprovalStatus ?? this.vendorApprovalStatus,
-    vendorRejectionReason:
-        vendorRejectionReason ?? this.vendorRejectionReason,
+    vendorRejectionReason: vendorRejectionReason ?? this.vendorRejectionReason,
     accountStatus: accountStatus ?? this.accountStatus,
   );
 }
@@ -229,8 +229,16 @@ abstract interface class MarketplaceRepository implements ReverseGeocoder {
   Future<ProduceOrder> buyListing({
     required ProduceListing listing,
     required int quantity,
+    MarketplacePayment payment = const MarketplacePayment.cashOnPickup(),
   });
-  Future<ProduceOrder> checkoutCart();
+  Future<ProduceOrder> checkoutCart({
+    MarketplacePayment payment = const MarketplacePayment.cashOnPickup(),
+  });
+  Stream<List<ListingComment>> watchListingComments(String listingId);
+  Future<void> addListingComment({
+    required String listingId,
+    required String text,
+  });
   Future<List<ProduceReservation>> loadReservations();
   Future<bool> cancelReservation({required String reservationId});
   Future<List<ProduceOrder>> loadOrders();
@@ -275,6 +283,9 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
   final Map<String, VendorLocation> _vendorLocations = {};
   final Map<String, String> _verificationStatuses = {};
   static final Map<String, List<MarketplaceReview>> _vendorReviews = {};
+  final Map<String, List<ListingComment>> _listingComments = {};
+  final StreamController<String> _listingCommentChanges =
+      StreamController<String>.broadcast();
   final Set<String> _reportedVendorIds = {};
   MarketplaceAccount? _currentAccount;
 
@@ -723,7 +734,8 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
     required String details,
   }) async {
     _requirePurchaser();
-    if (category.trim().isEmpty || details.trim().isEmpty ||
+    if (category.trim().isEmpty ||
+        details.trim().isEmpty ||
         details.trim().length > 2000) {
       throw const MarketplaceApiException(
         'Choose a category and enter details up to 2,000 characters.',
@@ -738,7 +750,7 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
     required int rating,
     required String comment,
   }) async {
-    final buyer = _requireBuyer();
+    final reviewer = _requirePurchaser();
     final normalizedVendorId = vendorId.trim().toLowerCase();
     final normalizedOrderId = orderId?.trim();
     final trimmedComment = comment.trim();
@@ -746,6 +758,12 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
         (normalizedOrderId != null && normalizedOrderId.isEmpty)) {
       throw const MarketplaceApiException(
         'This review is missing its vendor or purchase reference.',
+      );
+    }
+    if (normalizedVendorId == reviewer.id.toLowerCase() ||
+        normalizedVendorId == reviewer.email.toLowerCase()) {
+      throw const MarketplaceApiException(
+        'You cannot review your own vendor store.',
       );
     }
     if (rating < 1 || rating > 5) {
@@ -761,14 +779,20 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
         'Reviews must be 500 characters or fewer.',
       );
     }
+    final reviewerName = reviewer.role == 'Vendor'
+        ? (reviewer.companyName?.trim().isNotEmpty == true
+              ? reviewer.companyName!.trim()
+              : reviewer.fullName?.trim())
+        : reviewer.fullName?.trim();
     final eligibleOrder =
         normalizedOrderId == null ||
         _service
-            .ordersFor(buyer.email)
+            .ordersFor(reviewer.email)
             .any(
               (order) =>
                   order.id == normalizedOrderId &&
-                  order.buyerEmail.toLowerCase() == buyer.email.toLowerCase() &&
+                  order.buyerEmail.toLowerCase() ==
+                      reviewer.email.toLowerCase() &&
                   order.items.any(
                     (item) =>
                         (item.status == 'completed' ||
@@ -790,7 +814,7 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
       () => <MarketplaceReview>[],
     );
     if (reviews.any((review) {
-      if (review.buyerEmail.toLowerCase() != buyer.email.toLowerCase()) {
+      if (review.buyerEmail.toLowerCase() != reviewer.email.toLowerCase()) {
         return false;
       }
       return normalizedOrderId == null
@@ -806,13 +830,13 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
       MarketplaceReview(
         id: DateTime.now().microsecondsSinceEpoch.toString(),
         vendorId: normalizedVendorId,
-        buyerEmail: buyer.email,
-        buyerName: buyer.fullName?.trim().isNotEmpty == true
-            ? buyer.fullName!.trim()
+        buyerEmail: reviewer.email,
+        buyerName: reviewerName != null && reviewerName.isNotEmpty
+            ? reviewerName
             : 'Marketplace customer',
-        buyerUid: buyer.id,
-        buyerPhotoUrl: buyer.profilePhotoUrl,
-        buyerPhotoBytes: buyer.profilePhotoBytes,
+        buyerUid: reviewer.id,
+        buyerPhotoUrl: reviewer.profilePhotoUrl,
+        buyerPhotoBytes: reviewer.profilePhotoBytes,
         orderId: normalizedOrderId,
         rating: rating,
         comment: trimmedComment,
@@ -889,15 +913,89 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
   Future<ProduceOrder> buyListing({
     required ProduceListing listing,
     required int quantity,
+    MarketplacePayment payment = const MarketplacePayment.cashOnPickup(),
   }) => _service.buyListing(
     buyerEmail: _requirePurchaser().email,
     listing: listing,
     quantity: quantity,
+    payment: payment,
   );
 
   @override
-  Future<ProduceOrder> checkoutCart() =>
-      _service.checkoutCart(_requirePurchaser().email);
+  Future<ProduceOrder> checkoutCart({
+    MarketplacePayment payment = const MarketplacePayment.cashOnPickup(),
+  }) => _service.checkoutCart(_requirePurchaser().email, payment: payment);
+
+  @override
+  Stream<List<ListingComment>> watchListingComments(String listingId) async* {
+    final normalizedListingId = listingId.trim();
+    if (normalizedListingId.isEmpty) {
+      yield const <ListingComment>[];
+      return;
+    }
+    yield _commentsFor(normalizedListingId);
+    await for (final changedListingId in _listingCommentChanges.stream) {
+      if (changedListingId == normalizedListingId) {
+        yield _commentsFor(normalizedListingId);
+      }
+    }
+  }
+
+  @override
+  Future<void> addListingComment({
+    required String listingId,
+    required String text,
+  }) async {
+    final author = _requirePurchaser();
+    final normalizedListingId = listingId.trim();
+    final trimmedText = text.trim();
+    if (normalizedListingId.isEmpty) {
+      throw const MarketplaceApiException(
+        'This listing is missing its reference.',
+      );
+    }
+    if (trimmedText.isEmpty) {
+      throw const MarketplaceApiException('Write a comment before posting.');
+    }
+    if (trimmedText.length > 1000) {
+      throw const MarketplaceApiException(
+        'Comments must be 1,000 characters or fewer.',
+      );
+    }
+    final authorName = author.role == 'Vendor'
+        ? (author.companyName?.trim().isNotEmpty == true
+              ? author.companyName!.trim()
+              : author.fullName?.trim())
+        : author.fullName?.trim();
+    _listingComments
+        .putIfAbsent(normalizedListingId, () => <ListingComment>[])
+        .insert(
+          0,
+          ListingComment(
+            id: DateTime.now().microsecondsSinceEpoch.toString(),
+            listingId: normalizedListingId,
+            authorUid: author.id,
+            authorName: authorName != null && authorName.isNotEmpty
+                ? authorName
+                : (author.role == 'Vendor' ? 'Vendor' : 'Marketplace customer'),
+            authorRole: author.role,
+            text: trimmedText,
+            createdAt: DateTime.now(),
+            authorPhotoUrl: author.profilePhotoUrl,
+            authorPhotoBytes: author.profilePhotoBytes,
+          ),
+        );
+    if (!_listingCommentChanges.isClosed) {
+      _listingCommentChanges.add(normalizedListingId);
+    }
+  }
+
+  List<ListingComment> _commentsFor(String listingId) {
+    final comments = List<ListingComment>.of(
+      _listingComments[listingId] ?? const <ListingComment>[],
+    )..sort((first, second) => second.createdAt.compareTo(first.createdAt));
+    return List.unmodifiable(comments);
+  }
 
   @override
   Future<List<ProduceReservation>> loadReservations() async =>
@@ -1095,7 +1193,9 @@ class InMemoryMarketplaceRepository implements MarketplaceRepository {
   }
 
   @override
-  void dispose() {}
+  void dispose() {
+    unawaited(_listingCommentChanges.close());
+  }
 
   String _buyerDisplayName(MarketplaceAccount account) {
     final name = account.fullName?.trim();

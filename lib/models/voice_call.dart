@@ -25,6 +25,7 @@ class VoiceCall {
     required this.receiverPhoto,
     required this.status,
     required this.createdAt,
+    this.callType = 'voice',
     this.acceptedAt,
     this.connectedAt,
     this.endedAt,
@@ -42,11 +43,14 @@ class VoiceCall {
   final String? receiverPhoto;
   final VoiceCallStatus status;
   final DateTime createdAt;
+  final String callType;
   final DateTime? acceptedAt;
   final DateTime? connectedAt;
   final DateTime? endedAt;
   final String? endedBy;
   final int? durationSeconds;
+
+  bool get isVideo => callType == 'video';
 
   bool get isParticipant => callerId.isNotEmpty && receiverId.isNotEmpty;
 
@@ -85,6 +89,7 @@ class VoiceCall {
       receiverPhoto: data['receiverPhoto'] as String?,
       status: statusFromString(data['status'] as String?),
       createdAt: _dateTimeFromValue(data['createdAt']),
+      callType: data['callType'] as String? ?? 'voice',
       acceptedAt: optionalDate('acceptedAt'),
       connectedAt: optionalDate('connectedAt'),
       endedAt: optionalDate('endedAt'),

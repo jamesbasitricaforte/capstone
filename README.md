@@ -2,9 +2,9 @@
 
 A Flutter marketplace using Firebase Authentication and Cloud Firestore for
 buyer and vendor accounts, product listings, orders, reservations, reviews,
-chat, favorites, notifications, and vendor map locations. Product and profile
-images use existing HTTPS image URLs; this project does not use Firebase
-Storage or another image-hosting integration.
+product comments, chat, favorites, notifications, and vendor map locations.
+Product and profile images use existing HTTPS image URLs; this project does not
+use Firebase Storage or another image-hosting integration.
 
 ## Run the app
 
@@ -53,8 +53,10 @@ is intentionally not user-editable in the app.
 
 Admin operations use the existing Firestore collections and are authorized by
 Firestore Rules. Reports retain their review history; activity entries use
-server timestamps. Orders and transaction records are monitoring-only, and
-payment processing is not implemented. Account suspension updates the
+server timestamps. Orders and transaction records are monitoring-only. The app
+records the selected payment method (cash on pickup or a manual GCash
+reference) on each order, but it does not connect to a live payment provider or
+move money. Account suspension updates the
 Firestore account status and Firestore Rules block restricted marketplace
 actions; without a trusted server, it cannot disable the Firebase
 Authentication account itself.

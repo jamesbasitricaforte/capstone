@@ -480,6 +480,7 @@ class MarketplaceService {
     required String buyerEmail,
     required ProduceListing listing,
     required int quantity,
+    MarketplacePayment payment = const MarketplacePayment.cashOnPickup(),
   }) async {
     _validateQuantity(quantity);
     _ensureNotOwnListing(buyerEmail, listing);
@@ -497,6 +498,7 @@ class MarketplaceService {
       buyerEmail: buyerEmail,
       createdAt: DateTime.now(),
       status: 'pending_vendor_confirmation',
+      payment: payment,
     );
     _orders.insert(0, order);
     _notifyVendorActivity(
@@ -511,7 +513,10 @@ class MarketplaceService {
     return order;
   }
 
-  Future<ProduceOrder> checkoutCart(String buyerEmail) async {
+  Future<ProduceOrder> checkoutCart(
+    String buyerEmail, {
+    MarketplacePayment payment = const MarketplacePayment.cashOnPickup(),
+  }) async {
     final cart = _buyerCarts.putIfAbsent(buyerEmail, () => {});
     if (cart.isEmpty) {
       throw StateError('Your cart is empty.');
@@ -546,6 +551,7 @@ class MarketplaceService {
       buyerEmail: buyerEmail,
       createdAt: DateTime.now(),
       status: 'pending_vendor_confirmation',
+      payment: payment,
     );
     _orders.insert(0, order);
     for (final item in order.items) {

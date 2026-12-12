@@ -19,6 +19,7 @@ import 'data/nominatim_reverse_geocoder.dart';
 import 'models/marketplace_messaging.dart';
 import 'models/marketplace_purchase.dart';
 import 'models/marketplace_trust.dart';
+import 'models/listing_comment.dart';
 import 'models/produce_listing.dart';
 import 'models/vendor_location.dart';
 import 'models/vendor_store_profile.dart';
@@ -1772,6 +1773,19 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
     _VendorReviewDraft draft,
   ) async {
     final vendorId = listing.ownerEmail ?? listing.ownerUid ?? listing.vendor;
+    final reviewerId = _signedInUserId;
+    final reviewerEmail = _signedInEmail?.toLowerCase();
+    if (reviewerId != null && vendorId == reviewerId ||
+        reviewerEmail != null && vendorId.toLowerCase() == reviewerEmail) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('You cannot review your own vendor store.'),
+          ),
+        );
+      }
+      return null;
+    }
     try {
       await _service.reviewVendor(
         vendorId: vendorId,
@@ -1896,14 +1910,19 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
       return;
     }
     if (!mounted) return;
+    final canReviewStore =
+        (_signedInRole == 'Buyer' || _signedInRole == 'Vendor') &&
+        !_ownsListing(listing);
     await showDialog<void>(
       context: context,
       builder: (context) => _ListingDetailsDialog(
         listing: listing,
+        repository: _service,
         availableQuantity: _service.availableQuantity(listing),
         trustSummary: trust,
         canPurchase: _signedInRole != 'Vendor' || !_ownsListing(listing),
-        canReviewStore: _signedInRole == 'Buyer',
+        canReviewStore: canReviewStore,
+        canComment: _signedInRole == 'Buyer' || _signedInRole == 'Vendor',
         currentBuyerId: _signedInUserId,
         currentBuyerEmail: _signedInEmail,
         onReviewStore: _reviewVendorStore,
@@ -1928,13 +1947,19 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
     try {
       final profile = await _service.loadVendorStoreProfile(vendorId);
       final listings = await _service.loadVendorListings(vendorId);
+      VendorTrustSummary? trust;
+      try {
+        trust = await _service.loadVendorTrust(vendorId);
+      } catch (error) {
+        trust = null;
+      }
       if (!mounted) return;
       if (profile != null) {
         setState(() => _vendorStoreProfiles[vendorId] = profile);
       }
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (context) => VendorStorePage(
+          builder: (storeContext) => VendorStorePage(
             profile:
                 profile ??
                 VendorStoreProfile(
@@ -1951,6 +1976,26 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
                     listing.ownerUid?.trim().isNotEmpty == true
                 ? () => _contactVendor(listing)
                 : null,
+            trust: trust,
+            onReviewStore: () async {
+              if (_signedInAccount == null) {
+                if (storeContext.mounted) {
+                  ScaffoldMessenger.of(storeContext).showSnackBar(
+                    const SnackBar(content: Text('Please sign in to rate this store.')),
+                  );
+                }
+                return null;
+              }
+              final draft = await showDialog<_VendorReviewDraft>(
+                context: storeContext,
+                builder: (context) => _VendorReviewDialog(
+                  vendorName: listing.vendor,
+                  isStoreFeedback: true,
+                ),
+              );
+              if (draft == null || !storeContext.mounted) return null;
+              return _reviewVendorStore(listing, draft);
+            },
           ),
         ),
       );
@@ -2161,33 +2206,23 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
     if (!await _ensurePurchaserAccess(action: 'place an order') || !mounted) {
       return;
     }
-    final confirm = await showDialog<bool>(
+    final result = await showDialog<_CheckoutPaymentResult>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Confirm your purchase'),
-        content: Text(
-          '$quantity ${listing.unit} of ${listing.name}\n'
-          'Pickup: ${listing.location}\n'
-          'Total: ₱${listing.price * quantity}\n\n'
-          'This records your order. Payment and pickup are arranged directly with the vendor.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Confirm purchase'),
-          ),
-        ],
+      builder: (context) => _CheckoutPaymentDialog(
+        title: 'Confirm your purchase',
+        message:
+            '$quantity ${listing.unit} of ${listing.name}\n'
+            'Pickup: ${listing.location}\n'
+            'Total: ₱${listing.price * quantity}',
+        confirmLabel: 'Confirm purchase',
       ),
     );
-    if (confirm != true || !mounted) return;
+    if (result == null || !mounted) return;
     try {
       final order = await _service.buyListing(
         listing: listing,
         quantity: quantity,
+        payment: result.payment,
       );
       await _refreshInventory();
       if (!mounted) return;
@@ -2237,30 +2272,19 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
       return;
     }
     final total = _cartItems.fold(0, (sum, item) => sum + item.subtotal);
-    final confirm = await showDialog<bool>(
+    final result = await showDialog<_CheckoutPaymentResult>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Place your order?'),
-        content: Text(
-          '${_cartItems.length} produce item(s)\n'
-          'Order total: ₱$total\n\n'
-          'Payment and pickup are arranged directly with each vendor.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Keep shopping'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Place order'),
-          ),
-        ],
+      builder: (context) => _CheckoutPaymentDialog(
+        title: 'Place your order?',
+        message:
+            '${_cartItems.length} produce item(s)\n'
+            'Order total: ₱$total',
+        confirmLabel: 'Place order',
       ),
     );
-    if (confirm != true || !mounted) return;
+    if (result == null || !mounted) return;
     try {
-      final order = await _service.checkoutCart();
+      final order = await _service.checkoutCart(payment: result.payment);
       await _refreshBuyerCart();
       await _refreshInventory();
       if (!mounted) return;
@@ -2284,7 +2308,8 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
         title: const Text('Order placed'),
         content: Text(
           'Order ${order.id.split('-').last} is confirmed. Total: ₱${order.total}.\n\n'
-          'Arrange pickup and payment with the vendor(s) listed in your order.',
+          'Payment: ${order.payment.summaryLabel}\n'
+          '${order.payment.isGcash ? 'The vendor will verify your GCash reference before pickup.' : 'Pay in cash when you pick up your order.'}',
         ),
         actions: [
           TextButton(
@@ -3576,7 +3601,7 @@ class _ExploreHowItWorks extends StatelessWidget {
       _ExploreBenefitCard(
         icon: Icons.shopping_bag_outlined,
         title: 'Order or reserve',
-        description: 'Choose a quantity, then arrange payment and pickup directly with the vendor.',
+        description: 'Choose a quantity, then pay with GCash or cash on pickup and arrange pickup with the vendor.',
       ),
     ];
 
@@ -4486,10 +4511,12 @@ class _MarketplaceFooter extends StatelessWidget {
 class _ListingDetailsDialog extends StatefulWidget {
   const _ListingDetailsDialog({
     required this.listing,
+    required this.repository,
     required this.availableQuantity,
     required this.trustSummary,
     required this.canPurchase,
     required this.canReviewStore,
+    required this.canComment,
     required this.currentBuyerId,
     required this.currentBuyerEmail,
     required this.onReviewStore,
@@ -4502,10 +4529,12 @@ class _ListingDetailsDialog extends StatefulWidget {
   });
 
   final ProduceListing listing;
+  final MarketplaceRepository repository;
   final int availableQuantity;
   final VendorTrustSummary trustSummary;
   final bool canPurchase;
   final bool canReviewStore;
+  final bool canComment;
   final String? currentBuyerId;
   final String? currentBuyerEmail;
   final Future<VendorTrustSummary?> Function(
@@ -4875,6 +4904,13 @@ class _ListingDetailsDialogState extends State<_ListingDetailsDialog> {
                       ),
                       onReview: _reviewVendorStore,
                     ),
+                    const SizedBox(height: 24),
+                    _ListingCommentsSection(
+                      repository: widget.repository,
+                      listingId: widget.listing.id,
+                      currentUserId: widget.currentBuyerId,
+                      canComment: widget.canComment,
+                    ),
                   ],
                 ),
               ),
@@ -5137,6 +5173,224 @@ class _VendorFeedbackPanel extends StatelessWidget {
 String _reviewDateLabel(DateTime date) {
   final localDate = date.toLocal();
   return '${localDate.year}-${localDate.month.toString().padLeft(2, '0')}-${localDate.day.toString().padLeft(2, '0')}';
+}
+
+/// Public per-listing discussion shown in the listing details dialog.
+///
+/// Guests can read the thread; signed-in buyers and vendors can post. The
+/// repository enforces the same rule server-side.
+class _ListingCommentsSection extends StatefulWidget {
+  const _ListingCommentsSection({
+    required this.repository,
+    required this.listingId,
+    required this.currentUserId,
+    required this.canComment,
+  });
+
+  final MarketplaceRepository repository;
+  final String listingId;
+  final String? currentUserId;
+  final bool canComment;
+
+  @override
+  State<_ListingCommentsSection> createState() =>
+      _ListingCommentsSectionState();
+}
+
+class _ListingCommentsSectionState extends State<_ListingCommentsSection> {
+  final _controller = TextEditingController();
+  bool _isSubmitting = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _post() async {
+    final text = _controller.text.trim();
+    if (text.isEmpty) {
+      setState(() => _error = 'Write a comment before posting.');
+      return;
+    }
+    setState(() {
+      _isSubmitting = true;
+      _error = null;
+    });
+    try {
+      await widget.repository.addListingComment(
+        listingId: widget.listingId,
+        text: text,
+      );
+      if (!mounted) return;
+      _controller.clear();
+      setState(() => _isSubmitting = false);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _error = error.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'Product comments',
+          style: TextStyle(
+            color: _deepForest,
+            fontSize: 18,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'Everyone can read this discussion. Sign in as a buyer or vendor to join.',
+          style: TextStyle(color: _muted, fontSize: 12),
+        ),
+        const SizedBox(height: 10),
+        if (widget.canComment)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _controller,
+                  maxLength: 1000,
+                  minLines: 1,
+                  maxLines: 4,
+                  decoration: const InputDecoration(
+                    hintText: 'Ask about freshness, quantity, or pickup…',
+                    counterText: '',
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              IconButton.filled(
+                tooltip: 'Post comment',
+                onPressed: _isSubmitting ? null : _post,
+                icon: _isSubmitting
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.send),
+              ),
+            ],
+          )
+        else
+          const Text(
+            'Sign in to post a comment.',
+            style: TextStyle(color: _muted),
+          ),
+        if (_error != null) ...[
+          const SizedBox(height: 6),
+          Text(_error!, style: const TextStyle(color: Color(0xFF9D4038))),
+        ],
+        const SizedBox(height: 12),
+        StreamBuilder<List<ListingComment>>(
+          stream: widget.repository.watchListingComments(widget.listingId),
+          builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              return const Text(
+                'Comments are unavailable right now.',
+                style: TextStyle(color: Color(0xFF9D4038)),
+              );
+            }
+            final comments = snapshot.data ?? const <ListingComment>[];
+            if (comments.isEmpty) {
+              return const Text(
+                'No comments yet. Start the discussion.',
+                style: TextStyle(color: _muted),
+              );
+            }
+            return Column(
+              children: comments.map((comment) {
+                final mine = comment.authorUid == widget.currentUserId;
+                return Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8F7F1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: _line),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ProfilePhotoAvatar(
+                            radius: 17,
+                            photoUrl: comment.authorPhotoUrl,
+                            photoBytes: comment.authorPhotoBytes,
+                          ),
+                          const SizedBox(width: 9),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        comment.authorName,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: _ink,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    if (mine) ...[
+                                      const SizedBox(width: 6),
+                                      const Text(
+                                        'You',
+                                        style: TextStyle(
+                                          color: _leaf,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                Text(
+                                  '${comment.isVendor ? 'Vendor' : 'Buyer'} · '
+                                  '${_reviewDateLabel(comment.createdAt)}',
+                                  style: const TextStyle(
+                                    color: _muted,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 7),
+                      Text(
+                        comment.text,
+                        style: const TextStyle(color: _ink, height: 1.4),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            );
+          },
+        ),
+      ],
+    );
+  }
 }
 
 class _DetailFact extends StatelessWidget {
@@ -5521,6 +5775,177 @@ class _VendorReviewDialogState extends State<_VendorReviewDialog> {
       ),
     ],
   );
+}
+
+class _CheckoutPaymentResult {
+  const _CheckoutPaymentResult(this.payment);
+
+  final MarketplacePayment payment;
+}
+
+/// Collects the payment method (cash on pickup or GCash e-wallet) before an
+/// order is placed. GCash uses a manual reference-number verification flow
+/// because the app has no live payment-provider integration yet.
+class _CheckoutPaymentDialog extends StatefulWidget {
+  const _CheckoutPaymentDialog({
+    required this.title,
+    required this.message,
+    required this.confirmLabel,
+  });
+
+  final String title;
+  final String message;
+  final String confirmLabel;
+
+  @override
+  State<_CheckoutPaymentDialog> createState() => _CheckoutPaymentDialogState();
+}
+
+class _CheckoutPaymentDialogState extends State<_CheckoutPaymentDialog> {
+  final _referenceController = TextEditingController();
+  final _payerController = TextEditingController();
+  MarketplacePaymentMethod _method = MarketplacePaymentMethod.cashOnPickup;
+  String? _error;
+
+  @override
+  void dispose() {
+    _referenceController.dispose();
+    _payerController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (_method == MarketplacePaymentMethod.cashOnPickup) {
+      Navigator.pop(
+        context,
+        const _CheckoutPaymentResult(MarketplacePayment.cashOnPickup()),
+      );
+      return;
+    }
+    final reference = _referenceController.text.trim();
+    final payer = _payerController.text.trim();
+    if (reference.length < 6 || reference.length > 40) {
+      setState(
+        () => _error = 'Enter the GCash reference number (6 to 40 characters).',
+      );
+      return;
+    }
+    if (payer.isNotEmpty && (payer.length < 7 || payer.length > 20)) {
+      setState(
+        () => _error = 'Enter a valid GCash mobile number or leave it blank.',
+      );
+      return;
+    }
+    Navigator.pop(
+      context,
+      _CheckoutPaymentResult(
+        MarketplacePayment.gcash(
+          referenceNumber: reference,
+          payerNumber: payer.isEmpty ? null : payer,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 460),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(widget.message),
+              const SizedBox(height: 16),
+              const Text(
+                'Payment method',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              SegmentedButton<MarketplacePaymentMethod>(
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(
+                    value: MarketplacePaymentMethod.cashOnPickup,
+                    label: Text('Cash'),
+                    icon: Icon(Icons.payments_outlined, size: 18),
+                  ),
+                  ButtonSegment(
+                    value: MarketplacePaymentMethod.gcash,
+                    label: Text('GCash'),
+                    icon: Icon(Icons.account_balance_wallet_outlined, size: 18),
+                  ),
+                ],
+                selected: {_method},
+                onSelectionChanged: (selection) => setState(() {
+                  _method = selection.first;
+                  _error = null;
+                }),
+              ),
+              if (_method == MarketplacePaymentMethod.gcash) ...[
+                const SizedBox(height: 14),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF4F6F0),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Text(
+                    'Send your GCash payment to the vendor, then enter the '
+                    'reference number below. The vendor verifies it before '
+                    'pickup.',
+                    style: TextStyle(color: _muted, fontSize: 12, height: 1.4),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _referenceController,
+                  maxLength: 40,
+                  decoration: const InputDecoration(
+                    labelText: 'GCash reference number',
+                    hintText: 'e.g. 1234567890123',
+                    counterText: '',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _payerController,
+                  maxLength: 20,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'GCash mobile number (optional)',
+                    hintText: 'e.g. 09171234567',
+                    counterText: '',
+                  ),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _error!,
+                  style: const TextStyle(
+                    color: Color(0xFF9D4038),
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _submit, child: Text(widget.confirmLabel)),
+      ],
+    );
+  }
 }
 
 class _EditListingDialog extends StatefulWidget {
@@ -7510,7 +7935,8 @@ class _TransactionPage extends StatelessWidget {
                           ),
                           subtitle: Text(
                             '${order.createdAt.toLocal().toString().split('.').first}\n'
-                            '${order.items.map((item) => '${item.listing.name}: ${item.status.isEmpty ? order.status : item.status}').join(', ')}',
+                            '${order.items.map((item) => '${item.listing.name}: ${item.status.isEmpty ? order.status : item.status}').join(', ')}\n'
+                            'Payment: ${order.payment.summaryLabel}',
                           ),
                           isThreeLine: true,
                           trailing: IconButton(
@@ -7836,7 +8262,8 @@ class _VendorPurchasesContent extends StatelessWidget {
                 ),
                 subtitle: Text(
                   'Vendor: ${order.items.map((item) => item.listing.vendor).toSet().join(', ')}'
-                  '\n${order.status} · ₱${order.total}',
+                  '\n${order.status} · ₱${order.total}'
+                  '\nPayment: ${order.payment.summaryLabel}',
                 ),
                 isThreeLine: true,
                 trailing: IconButton(
@@ -7992,7 +8419,8 @@ class _VendorOrdersContent extends StatelessWidget {
                       ),
                       subtitle: Text(
                         'Buyer: ${order.buyerEmail}\n'
-                        '${order.status} · ${order.createdAt.toLocal().toString().split('.').first}',
+                        '${order.status} · ${order.createdAt.toLocal().toString().split('.').first}\n'
+                        'Payment: ${order.payment.summaryLabel} (${order.payment.statusLabel})',
                       ),
                       isThreeLine: true,
                       trailing: IconButton(
@@ -9070,7 +9498,7 @@ class _CartPage extends StatelessWidget {
                       ),
                       const SizedBox(height: 8),
                       const Text(
-                        'Payment and pickup are arranged directly with each vendor.',
+                        'Pay with GCash or in cash on pickup. Pickup details are arranged with each vendor.',
                         style: TextStyle(color: _muted, fontSize: 12),
                       ),
                       const SizedBox(height: 16),

@@ -265,7 +265,7 @@ class _MarketplaceConversationDialogState
     }
   }
 
-  Future<void> _startVoiceCall() async {
+  Future<void> _startCall({required bool video}) async {
     if (_startingCall) return;
     // Reuse the caller-owned service from the app shell when it is provided so
     // incoming-call tracking shares one WebRTC session. Otherwise keep a dialog
@@ -295,6 +295,7 @@ class _MarketplaceConversationDialogState
         receiverId: receiverId,
         receiverName: receiverName,
         receiverPhoto: receiverPhoto,
+        callType: video ? 'video' : 'voice',
       );
       if (!mounted) return;
       await VoiceCallScreen.showOutgoing(
@@ -402,7 +403,7 @@ class _MarketplaceConversationDialogState
           ),
           IconButton(
             tooltip: 'Start voice call',
-            onPressed: _startingCall ? null : _startVoiceCall,
+            onPressed: _startingCall ? null : () => _startCall(video: false),
             icon: _startingCall
                 ? const SizedBox(
                     width: 20,
@@ -410,6 +411,11 @@ class _MarketplaceConversationDialogState
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.phone_outlined),
+          ),
+          IconButton(
+            tooltip: 'Start video call',
+            onPressed: _startingCall ? null : () => _startCall(video: true),
+            icon: const Icon(Icons.videocam_outlined),
           ),
           IconButton(
             tooltip: 'Report this user',
@@ -697,12 +703,16 @@ class _CallThreadEntry extends StatelessWidget {
     };
     final durationSeconds = call.durationSeconds;
     final durationText = durationSeconds != null && durationSeconds > 0
-        ? ' · ${Duration(seconds: durationSeconds).inMinutes.remainder(60).toString().padLeft(2, '0')}'
+        ? ' • ${Duration(seconds: durationSeconds).inMinutes.remainder(60).toString().padLeft(2, '0')}'
               ':${Duration(seconds: durationSeconds).inSeconds.remainder(60).toString().padLeft(2, '0')}'
         : '';
     final time = TimeOfDay.fromDateTime(call.createdAt.toLocal())
         .format(context);
     final accent = isProblem ? const Color(0xFFC94A42) : AppColors.primary;
+    final callLabel = call.isVideo ? 'video call' : 'call';
+    final icon = call.isVideo
+        ? (incoming ? Icons.videocam : Icons.videocam_outlined)
+        : (incoming ? Icons.call_received : Icons.call_made);
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
@@ -725,14 +735,14 @@ class _CallThreadEntry extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    incoming ? Icons.call_received : Icons.call_made,
+                    icon,
                     size: 16,
                     color: accent,
                   ),
                   const SizedBox(width: 8),
                   Flexible(
                     child: Text(
-                      '$direction call · $statusLabel$durationText · $time',
+                      '$direction $callLabel • $statusLabel$durationText • $time',
                       style: TextStyle(
                         fontSize: 12,
                         color: isProblem

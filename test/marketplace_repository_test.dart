@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:project_rescue/data/marketplace_repository.dart';
 import 'package:project_rescue/data/marketplace_service.dart';
+import 'package:project_rescue/models/listing_comment.dart';
+import 'package:project_rescue/models/marketplace_purchase.dart';
 import 'package:project_rescue/models/produce_listing.dart';
 
 void main() {
@@ -1120,6 +1122,220 @@ void main() {
 
       expect(conversation.buyerLabel, account.email);
       expect(conversation.vendorLabel, 'vendor@example.test');
+    },
+  );
+
+  test('orders record GCash and cash-on-pickup payment details', () async {
+    final repository = InMemoryMarketplaceRepository();
+    addTearDown(repository.dispose);
+    await repository.register(
+      const MarketplaceCredentials(
+        email: 'payment-vendor@example.test',
+        password: 'local-password',
+        role: 'Vendor',
+      ),
+    );
+    const listing = ProduceListing(
+      id: 'payment-listing',
+      name: 'Fresh Carrots',
+      category: 'Vegetables',
+      price: 30,
+      unit: 'kg',
+      quantity: '10',
+      condition: 'Fresh',
+      vendor: 'Green Basket',
+      vendorInitials: 'GB',
+      location: 'Market Road',
+      imageUrl: '',
+      ownerUid: 'payment-vendor@example.test',
+    );
+    await repository.addListing(listing);
+    await repository.register(
+      const MarketplaceCredentials(
+        email: 'payment-buyer@example.test',
+        password: 'local-password',
+        role: 'Buyer',
+      ),
+    );
+
+    final gcashOrder = await repository.buyListing(
+      listing: listing,
+      quantity: 1,
+      payment: const MarketplacePayment.gcash(
+        referenceNumber: 'GCASH-REF-123456',
+        payerNumber: '09171234567',
+      ),
+    );
+    expect(gcashOrder.payment.isGcash, isTrue);
+    expect(gcashOrder.payment.referenceNumber, 'GCASH-REF-123456');
+    expect(gcashOrder.payment.payerNumber, '09171234567');
+    expect(gcashOrder.payment.paymentStatus, 'pending_verification');
+    expect(gcashOrder.payment.summaryLabel, contains('GCASH-REF-123456'));
+
+    await repository.addToCart(listing: listing, quantity: 1);
+    final cashOrder = await repository.checkoutCart();
+    expect(cashOrder.payment.isGcash, isFalse);
+    expect(cashOrder.payment.paymentStatus, 'pay_on_pickup');
+
+    final legacyOrder = ProduceOrder.fromJson({
+      'id': 'legacy-order',
+      'items': <dynamic>[],
+      'buyer_email': 'payment-buyer@example.test',
+      'created_at': DateTime.now().toIso8601String(),
+    });
+    expect(legacyOrder.payment.isGcash, isFalse);
+    expect(legacyOrder.payment.paymentStatus, 'pay_on_pickup');
+  });
+
+  test('vendors can rate another vendor store but not their own', () async {
+    final seller = InMemoryMarketplaceRepository();
+    final purchaser = InMemoryMarketplaceRepository();
+    addTearDown(seller.dispose);
+    addTearDown(purchaser.dispose);
+    await seller.register(
+      const MarketplaceCredentials(
+        email: 'vv-seller@example.test',
+        password: 'local-password',
+        role: 'Vendor',
+        companyName: 'Seller Farm',
+      ),
+    );
+    const listing = ProduceListing(
+      id: 'vv-listing',
+      name: 'Fresh Cabbage',
+      category: 'Vegetables',
+      price: 25,
+      unit: 'kg',
+      quantity: '4',
+      condition: 'Fresh',
+      vendor: 'Seller Farm',
+      vendorInitials: 'SF',
+      location: 'Market Road',
+      imageUrl: '',
+      ownerEmail: 'vv-seller@example.test',
+      ownerUid: 'vv-seller@example.test',
+    );
+    await seller.addListing(listing);
+    await purchaser.register(
+      const MarketplaceCredentials(
+        email: 'vv-purchaser@example.test',
+        password: 'local-password',
+        role: 'Vendor',
+        companyName: 'Buyer Vendor Store',
+      ),
+    );
+
+    final order = await purchaser.buyListing(listing: listing, quantity: 1);
+    await expectLater(
+      purchaser.reviewVendor(
+        vendorId: 'vv-purchaser@example.test',
+        rating: 5,
+        comment: 'Reviewing my own store',
+      ),
+      throwsA(isA<MarketplaceApiException>()),
+    );
+    await seller.updateVendorOrder(orderId: order.id, status: 'approved');
+    await seller.updateVendorOrder(orderId: order.id, status: 'completed');
+    await purchaser.reviewVendor(
+      vendorId: 'vv-seller@example.test',
+      orderId: order.id,
+      rating: 5,
+      comment: 'Reliable fellow vendor',
+    );
+
+    final trust = await purchaser.loadVendorTrust('vv-seller@example.test');
+    expect(trust.reviewCount, 1);
+    expect(trust.reviews.single.buyerName, 'Buyer Vendor Store');
+    expect(trust.reviews.single.isVerifiedPurchase, isTrue);
+  });
+
+  test(
+    'listing comments are public and accept buyer and vendor posts',
+    () async {
+      final repository = InMemoryMarketplaceRepository();
+      addTearDown(repository.dispose);
+      await repository.register(
+        const MarketplaceCredentials(
+          email: 'comment-vendor@example.test',
+          password: 'local-password',
+          role: 'Vendor',
+          companyName: 'Comment Farm',
+        ),
+      );
+      await repository.addListing(
+        const ProduceListing(
+          id: 'comment-listing',
+          name: 'Fresh Lettuce',
+          category: 'Vegetables',
+          price: 20,
+          unit: 'kg',
+          quantity: '5',
+          condition: 'Fresh',
+          vendor: 'Comment Farm',
+          vendorInitials: 'CF',
+          location: 'Market Road',
+          imageUrl: '',
+          ownerUid: 'comment-vendor@example.test',
+        ),
+      );
+      await repository.register(
+        const MarketplaceCredentials(
+          email: 'comment-buyer@example.test',
+          password: 'local-password',
+          role: 'Buyer',
+          fullName: 'Comment Buyer',
+        ),
+      );
+
+      await repository.addListingComment(
+        listingId: 'comment-listing',
+        text: 'Is this available on Saturday?',
+      );
+      final afterBuyer = await repository
+          .watchListingComments('comment-listing')
+          .first;
+      expect(afterBuyer, hasLength(1));
+      expect(afterBuyer.single.authorName, 'Comment Buyer');
+      expect(afterBuyer.single.authorRole, 'Buyer');
+      expect(afterBuyer.single.isVendor, isFalse);
+
+      await repository.signIn(
+        const MarketplaceCredentials(
+          email: 'comment-vendor@example.test',
+          password: 'local-password',
+          role: 'Vendor',
+        ),
+      );
+      await repository.addListingComment(
+        listingId: 'comment-listing',
+        text: 'Yes, until noon.',
+      );
+      final afterVendor = await repository
+          .watchListingComments('comment-listing')
+          .first;
+      expect(afterVendor, hasLength(2));
+      expect(afterVendor.first.text, 'Yes, until noon.');
+      expect(afterVendor.first.isVendor, isTrue);
+      expect(afterVendor.first.authorName, 'Comment Farm');
+
+      await expectLater(
+        repository.addListingComment(listingId: 'comment-listing', text: '   '),
+        throwsA(isA<MarketplaceApiException>()),
+      );
+
+      await repository.signOut();
+      await expectLater(
+        repository.addListingComment(
+          listingId: 'comment-listing',
+          text: 'Guest comment',
+        ),
+        throwsA(isA<MarketplaceApiException>()),
+      );
+      final guestView = await repository
+          .watchListingComments('comment-listing')
+          .first;
+      expect(guestView, hasLength(2));
+      expect(guestView, everyElement(isA<ListingComment>()));
     },
   );
 }

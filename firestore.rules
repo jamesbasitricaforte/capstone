@@ -392,6 +392,10 @@ service cloud.firestore {
           'total',
           'status',
           'buyer_hidden',
+          'payment_method',
+          'payment_status',
+          'payment_reference',
+          'payment_payer_number',
           'created_at'
         ])
         && data.keys().hasOnly([
@@ -408,6 +412,10 @@ service cloud.firestore {
           'total',
           'status',
           'buyer_hidden',
+          'payment_method',
+          'payment_status',
+          'payment_reference',
+          'payment_payer_number',
           'created_at'
         ])
         && data.id == transactionId
@@ -431,6 +439,30 @@ service cloud.firestore {
         && data.total == data.unit_price * data.quantity
         && data.listing is map
         && data.buyer_hidden == false
+        && data.payment_method in ['gcash', 'cash_on_pickup']
+        && (
+          (
+            data.payment_method == 'gcash'
+            && data.payment_status == 'pending_verification'
+            && data.payment_reference is string
+            && data.payment_reference.size() >= 6
+            && data.payment_reference.size() <= 40
+            && (
+              data.payment_payer_number == null
+              || (
+                data.payment_payer_number is string
+                && data.payment_payer_number.size() >= 7
+                && data.payment_payer_number.size() <= 20
+              )
+            )
+          )
+          || (
+            data.payment_method == 'cash_on_pickup'
+            && data.payment_status == 'pay_on_pickup'
+            && data.payment_reference == null
+            && data.payment_payer_number == null
+          )
+        )
         && data.created_at == request.time
         && (
           (data.kind == 'order'
@@ -476,6 +508,7 @@ service cloud.firestore {
         && exists(vendorPath)
         && get(vendorPath).data.role == 'Vendor'
         && data.buyer_uid == request.auth.uid
+        && data.vendor_uid != request.auth.uid
         && data.buyer_name is string
         && (
           data.buyer_photo_url == null
@@ -847,6 +880,47 @@ service cloud.firestore {
       allow delete: if isVendor(request.auth.uid)
         && resource.data.owner_uid == request.auth.uid
         && resource.data.vendor_uid == request.auth.uid;
+
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if isPurchaser(request.auth.uid)
+          && request.resource.data.keys().hasAll([
+            'listing_id',
+            'author_uid',
+            'author_name',
+            'author_role',
+            'text',
+            'created_at'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'listing_id',
+            'author_uid',
+            'author_name',
+            'author_role',
+            'author_photo_url',
+            'text',
+            'created_at'
+          ])
+          && request.resource.data.listing_id == listingId
+          && request.resource.data.author_uid == request.auth.uid
+          && request.resource.data.author_role
+            == get(
+              /databases/$(database)/documents/users/$(request.auth.uid)
+            ).data.role
+          && request.resource.data.author_name is string
+          && request.resource.data.author_name.size() > 0
+          && request.resource.data.author_name.size() <= 120
+          && (
+            !request.resource.data.keys().hasAny(['author_photo_url'])
+            || request.resource.data.author_photo_url == null
+            || validHttpsUrl(request.resource.data.author_photo_url)
+          )
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 1000
+          && request.resource.data.created_at == request.time;
+        allow update, delete: if false;
+      }
 
       match /image_chunks/{chunkId} {
         allow read: if true;
@@ -1631,7 +1705,7 @@ service cloud.firestore {
             )
           )
           && request.resource.data.callId == callId
-          && request.resource.data.callType == 'voice'
+          && request.resource.data.callType in ['voice', 'video']
           && request.resource.data.status == 'calling'
           && request.resource.data.conversationId is string
           && request.resource.data.createdAt == request.time

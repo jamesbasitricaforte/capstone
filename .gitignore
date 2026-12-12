@@ -54,3 +54,6 @@ app.*.map.json
 /flutter
 google-services (*.json
 firestore-debug.log
+
+/android/app/release-keystore.jks
+/android/app/*.jks

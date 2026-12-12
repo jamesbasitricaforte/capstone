@@ -1351,6 +1351,44 @@ void main() {
     expect(find.text('Fresh Tomatoes'), findsWidgets);
   });
 
+  testWidgets('buyers can rate a vendor from the vendor store page', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 2200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final repository = _VendorStoreBrowsingRepository(Uint8List(0));
+    addTearDown(repository.dispose);
+    await tester.pumpWidget(MyApp(repository: repository));
+    await tester.pumpAndSettle();
+    await registerBuyer(tester, email: 'vendor-store-reviewer@example.com');
+    await openMarketFromExplore(tester);
+    await tester.tap(find.text('Guest Store').first);
+    await tester.pumpAndSettle();
+
+    expect(find.text('0 reviews'), findsOneWidget);
+    await tester.ensureVisible(find.text('Rate this store'));
+    await tester.tap(find.text('Rate this store'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Share your experience with this vendor store.'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byTooltip('Rate 4 stars'));
+    await tester.enterText(
+      find.byType(TextFormField).last,
+      'Fresh produce and helpful service.',
+    );
+    await tester.tap(find.text('Submit feedback'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('1 review'), findsOneWidget);
+    expect(find.text('Fresh produce and helpful service.'), findsOneWidget);
+  });
+
   testWidgets('buyers can message a vendor from the vendor store page', (
     tester,
   ) async {

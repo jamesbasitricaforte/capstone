@@ -8,6 +8,7 @@ import 'package:latlong2/latlong.dart';
 import '../models/marketplace_messaging.dart';
 import '../models/marketplace_purchase.dart';
 import '../models/marketplace_trust.dart';
+import '../models/listing_comment.dart';
 import '../models/produce_listing.dart';
 import '../models/vendor_location.dart';
 import '../models/vendor_store_profile.dart';
@@ -751,7 +752,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     required int rating,
     required String comment,
   }) async {
-    final buyer = await _requireCommerceAccount('Buyer');
+    final reviewer = await _requireMessagingAccount();
     final normalizedVendorId = _resolveReviewVendorUid(vendorId);
     final normalizedOrderId = orderId?.trim();
     final trimmedComment = comment.trim();
@@ -759,6 +760,12 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         (normalizedOrderId != null && normalizedOrderId.isEmpty)) {
       throw const MarketplaceApiException(
         'This review is missing its vendor or purchase reference.',
+      );
+    }
+    if (normalizedVendorId == reviewer.id ||
+        normalizedVendorId.toLowerCase() == reviewer.email.toLowerCase()) {
+      throw const MarketplaceApiException(
+        'You cannot review your own vendor store.',
       );
     }
     if (rating < 1 || rating > 5) {
@@ -776,11 +783,14 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     }
 
     final reviewId =
-        '${normalizedVendorId}_${buyer.id}_${normalizedOrderId ?? 'store'}';
+        '${normalizedVendorId}_${reviewer.id}_${normalizedOrderId ?? 'store'}';
     final reviewReference = _vendorReviews.doc(reviewId);
     final orderReference = normalizedOrderId == null
         ? null
         : _marketplaceTransactions.doc(normalizedOrderId);
+    final reviewerName = reviewer.role == 'Vendor'
+        ? _vendorMessageLabel(reviewer)
+        : _buyerMessageLabel(reviewer);
     await _firestore.runTransaction((transaction) async {
       final existingReview = await transaction.get(reviewReference);
       if (existingReview.exists) {
@@ -793,7 +803,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         final data = order.data();
         if (data == null ||
             data['kind'] != 'order' ||
-            data['buyer_uid'] != buyer.id ||
+            data['buyer_uid'] != reviewer.id ||
             data['vendor_uid'] != normalizedVendorId ||
             data['status'] != 'completed') {
           throw const MarketplaceApiException(
@@ -804,11 +814,11 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
       transaction.set(reviewReference, {
         'id': reviewId,
         'vendor_uid': normalizedVendorId,
-        'buyer_uid': buyer.id,
-        'buyer_name': buyer.fullName?.trim().isNotEmpty == true
-            ? buyer.fullName!.trim()
+        'buyer_uid': reviewer.id,
+        'buyer_name': reviewerName.isNotEmpty
+            ? reviewerName
             : 'Marketplace customer',
-        'buyer_photo_url': buyer.profilePhotoUrl,
+        'buyer_photo_url': reviewer.profilePhotoUrl,
         'order_id': normalizedOrderId,
         'rating': rating,
         'comment': trimmedComment,
@@ -816,6 +826,86 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         'created_at': FieldValue.serverTimestamp(),
       });
     });
+  }
+
+  @override
+  Stream<List<ListingComment>> watchListingComments(String listingId) {
+    final normalizedListingId = listingId.trim();
+    if (normalizedListingId.isEmpty) {
+      return const Stream<List<ListingComment>>.empty();
+    }
+    return _listingCommentCollection(normalizedListingId)
+        .orderBy('created_at', descending: true)
+        .snapshots()
+        .map(
+          (snapshot) => List<ListingComment>.unmodifiable(
+            snapshot.docs.map(
+              (document) => _commentFromDocument(document, normalizedListingId),
+            ),
+          ),
+        );
+  }
+
+  @override
+  Future<void> addListingComment({
+    required String listingId,
+    required String text,
+  }) async {
+    final author = await _requireMessagingAccount();
+    final normalizedListingId = listingId.trim();
+    final trimmedText = text.trim();
+    if (normalizedListingId.isEmpty) {
+      throw const MarketplaceApiException(
+        'This listing is missing its reference.',
+      );
+    }
+    if (trimmedText.isEmpty) {
+      throw const MarketplaceApiException('Write a comment before posting.');
+    }
+    if (trimmedText.length > 1000) {
+      throw const MarketplaceApiException(
+        'Comments must be 1,000 characters or fewer.',
+      );
+    }
+    final authorName = author.role == 'Vendor'
+        ? _vendorMessageLabel(author)
+        : _buyerMessageLabel(author);
+    try {
+      await _listingCommentCollection(normalizedListingId).add({
+        'listing_id': normalizedListingId,
+        'author_uid': author.id,
+        'author_name': authorName.isNotEmpty ? authorName : 'Marketplace user',
+        'author_role': author.role,
+        'author_photo_url': author.profilePhotoUrl,
+        'text': trimmedText,
+        'created_at': FieldValue.serverTimestamp(),
+      });
+    } on FirebaseException catch (error) {
+      throw MarketplaceApiException(
+        'Could not post your comment: ${error.message ?? error.code}',
+      );
+    }
+  }
+
+  ListingComment _commentFromDocument(
+    QueryDocumentSnapshot<Map<String, dynamic>> document,
+    String listingId,
+  ) {
+    final data = document.data();
+    final text = data['text'];
+    if (text is! String || text.trim().isEmpty) {
+      throw FormatException('Comment ${document.id} has no text.');
+    }
+    return ListingComment(
+      id: document.id,
+      listingId: listingId,
+      authorUid: data['author_uid'] as String? ?? '',
+      authorName: data['author_name'] as String? ?? 'Marketplace user',
+      authorRole: data['author_role'] as String? ?? 'Buyer',
+      text: text,
+      createdAt: _dateFromValue(data['created_at']),
+      authorPhotoUrl: data['author_photo_url'] as String?,
+    );
   }
 
   @override
@@ -967,6 +1057,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
           quantity: quantity,
           total: total,
           status: 'reserved',
+          payment: const MarketplacePayment.cashOnPickup(),
         ),
       );
       return ProduceReservation(
@@ -984,6 +1075,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
   Future<ProduceOrder> buyListing({
     required ProduceListing listing,
     required int quantity,
+    MarketplacePayment payment = const MarketplacePayment.cashOnPickup(),
   }) async {
     final buyer = await _requireCommerceAccount('Buyer');
     _validateQuantity(quantity);
@@ -1024,6 +1116,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
           quantity: quantity,
           total: total,
           status: status,
+          payment: payment,
         ),
       );
       return ProduceOrder(
@@ -1043,12 +1136,15 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         totalAmount: total,
         status: status,
         buyerUid: buyer.id,
+        payment: payment,
       );
     });
   }
 
   @override
-  Future<ProduceOrder> checkoutCart() async {
+  Future<ProduceOrder> checkoutCart({
+    MarketplacePayment payment = const MarketplacePayment.cashOnPickup(),
+  }) async {
     final buyer = await _requireCommerceAccount('Buyer');
     final cartSnapshot = await _cartCollection(buyer.id).get();
     if (cartSnapshot.docs.isEmpty) throw StateError('Your cart is empty.');
@@ -1127,6 +1223,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
             quantity: quantity,
             total: total,
             status: status,
+            payment: payment,
           ),
         );
         transaction.delete(entry.value);
@@ -1150,6 +1247,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         totalAmount: totalAmount,
         status: 'pending_vendor_confirmation',
         buyerUid: buyer.id,
+        payment: payment,
       );
     });
   }
@@ -1946,6 +2044,10 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
   CollectionReference<Map<String, dynamic>> get _vendorReviews =>
       _firestore.collection('vendor_reviews');
 
+  CollectionReference<Map<String, dynamic>> _listingCommentCollection(
+    String listingId,
+  ) => _firestore.collection('listings').doc(listingId).collection('comments');
+
   CollectionReference<Map<String, dynamic>> get _conversationCollection =>
       _firestore.collection('marketplace_conversations');
 
@@ -2397,6 +2499,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     required int quantity,
     required int total,
     required String status,
+    required MarketplacePayment payment,
   }) => {
     'id': id,
     'kind': kind,
@@ -2411,6 +2514,14 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     'total': total,
     'status': status,
     'buyer_hidden': false,
+    'payment_method': payment.isGcash ? 'gcash' : 'cash_on_pickup',
+    'payment_status': payment.paymentStatus,
+    'payment_reference': payment.isGcash
+        ? payment.referenceNumber?.trim()
+        : null,
+    'payment_payer_number': payment.isGcash
+        ? payment.payerNumber?.trim()
+        : null,
     'created_at': FieldValue.serverTimestamp(),
   };
 
@@ -2478,6 +2589,7 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
       ),
       status: data['status'] as String? ?? 'pending_vendor_confirmation',
       buyerUid: data['buyer_uid'] as String?,
+      payment: MarketplacePayment.fromJson(data),
     );
   }
 

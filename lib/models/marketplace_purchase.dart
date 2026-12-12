@@ -1,5 +1,59 @@
 import 'produce_listing.dart';
 
+enum MarketplacePaymentMethod { cashOnPickup, gcash }
+
+/// Payment selection attached to an order.
+///
+/// The app does not connect to a live payment provider yet, so GCash is a
+/// manual e-wallet flow: the buyer records the GCash reference number and the
+/// vendor verifies it before pickup. Cash on pickup remains available.
+class MarketplacePayment {
+  const MarketplacePayment.cashOnPickup()
+    : method = MarketplacePaymentMethod.cashOnPickup,
+      referenceNumber = null,
+      payerNumber = null;
+
+  const MarketplacePayment.gcash({
+    required this.referenceNumber,
+    this.payerNumber,
+  }) : method = MarketplacePaymentMethod.gcash;
+
+  factory MarketplacePayment.fromJson(Map<String, dynamic>? json) {
+    if (json?['payment_method'] == 'gcash') {
+      return MarketplacePayment.gcash(
+        referenceNumber: json?['payment_reference'] as String?,
+        payerNumber: json?['payment_payer_number'] as String?,
+      );
+    }
+    return const MarketplacePayment.cashOnPickup();
+  }
+
+  final MarketplacePaymentMethod method;
+  final String? referenceNumber;
+  final String? payerNumber;
+
+  bool get isGcash => method == MarketplacePaymentMethod.gcash;
+
+  String get methodLabel => isGcash ? 'GCash e-wallet' : 'Cash on pickup';
+
+  String get paymentStatus =>
+      isGcash ? 'pending_verification' : 'pay_on_pickup';
+
+  String get summaryLabel => isGcash
+      ? 'GCash · Ref ${referenceNumber?.trim().isNotEmpty == true ? referenceNumber!.trim() : '—'}'
+      : 'Cash on pickup';
+
+  String get statusLabel =>
+      isGcash ? 'For GCash verification' : 'Pay on pickup';
+
+  Map<String, dynamic> toJson() => {
+    'payment_method': isGcash ? 'gcash' : 'cash_on_pickup',
+    'payment_status': paymentStatus,
+    'payment_reference': isGcash ? referenceNumber?.trim() : null,
+    'payment_payer_number': isGcash ? payerNumber?.trim() : null,
+  };
+}
+
 class MarketplaceCartItem {
   const MarketplaceCartItem({
     required this.listing,
@@ -73,6 +127,7 @@ class ProduceOrder {
     this.totalAmount,
     this.status = 'placed',
     this.buyerUid,
+    this.payment = const MarketplacePayment.cashOnPickup(),
   });
 
   factory ProduceOrder.fromJson(Map<String, dynamic> json) => ProduceOrder(
@@ -87,6 +142,7 @@ class ProduceOrder {
     totalAmount: (json['total'] as num?)?.toInt(),
     status: json['status'] as String? ?? 'placed',
     buyerUid: json['buyer_uid'] as String?,
+    payment: MarketplacePayment.fromJson(json),
   );
 
   final String id;
@@ -96,6 +152,7 @@ class ProduceOrder {
   final int? totalAmount;
   final String status;
   final String? buyerUid;
+  final MarketplacePayment payment;
 
   int get total =>
       totalAmount ?? items.fold(0, (sum, item) => sum + item.subtotal);

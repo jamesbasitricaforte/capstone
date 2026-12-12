@@ -98,6 +98,9 @@ class VoiceCallService {
   bool _remoteDescriptionApplied = false;
   bool _speakerOn = true;
   bool _muted = false;
+  bool _videoEnabled = true;
+  bool _isFrontCamera = true;
+  String _activeCallType = 'voice';
   RTCVideoRenderer? _remoteRenderer;
   bool _remoteRendererReady = false;
   final Set<String> _appliedCandidates = <String>{};
@@ -108,8 +111,15 @@ class VoiceCallService {
   String? get currentUserId => _auth.currentUser?.uid;
   bool get hasActiveCall => _activeCallId != null;
 
-  /// Remote audio stream, available once the peer connection receives a track.
+  /// Remote media stream, available once the peer connection receives a track.
   MediaStream? get remoteStream => _remoteStream;
+
+  /// Local media stream (audio, and video for video calls).
+  MediaStream? get localStream => _localStream;
+
+  bool get isVideoEnabled => _videoEnabled;
+  bool get isFrontCamera => _isFrontCamera;
+  String get activeCallType => _activeCallType;
 
   Stream<VoiceCall> watchIncomingCalls() {
     final uid = currentUserId;
@@ -223,11 +233,39 @@ class VoiceCallService {
     }
   }
 
+  Future<void> requestCameraPermission() async {
+    if (kIsWeb) return;
+    // Best-effort: the native channel may not implement camera requests yet.
+    // getUserMedia will also trigger the system prompt when needed.
+    try {
+      final status = await _microphoneChannel.invokeMethod<String>(
+        'requestCameraPermission',
+      );
+      if (status == 'permanentlyDenied') {
+        throw const VoiceCallException(
+          'Camera permission is blocked. Enable it in Android app settings.',
+        );
+      }
+      if (status == 'denied') {
+        throw const VoiceCallException(
+          'Camera permission denied. Allow camera access and try again.',
+        );
+      }
+    } on MissingPluginException {
+      return;
+    } on VoiceCallException {
+      rethrow;
+    } catch (_) {
+      return;
+    }
+  }
+
   Future<VoiceCall> startCall({
     required String conversationId,
     required String receiverId,
     required String receiverName,
     String? receiverPhoto,
+    String callType = 'voice',
   }) async {
     final caller = _auth.currentUser;
     if (caller == null) {
@@ -240,10 +278,14 @@ class VoiceCallService {
     if (_activeCallId != null) {
       throw const VoiceCallException('You are already in another call.');
     }
+    final isVideo = callType == 'video';
     // Release anything left over from a previous call before starting a new
-    // one, then ask for the microphone before writing to Firestore.
+    // one, then ask for permissions before writing to Firestore.
     await cleanup();
     await requestMicrophonePermission();
+    if (isVideo) {
+      await requestCameraPermission();
+    }
 
     final callerDocument = await _firestore
         .collection('users')
@@ -262,6 +304,9 @@ class VoiceCallService {
     final callReference = _calls.doc();
     final callId = callReference.id;
     _activeCallId = callId;
+    _activeCallType = callType;
+    _videoEnabled = isVideo;
+    _isFrontCamera = true;
 
     await callReference.set({
       'callId': callId,
@@ -272,7 +317,7 @@ class VoiceCallService {
       'receiverId': receiverId,
       'receiverName': receiverName,
       'receiverPhoto': receiverPhoto,
-      'callType': 'voice',
+      'callType': callType,
       'status': 'calling',
       'offer': null,
       'answer': null,
@@ -286,9 +331,16 @@ class VoiceCallService {
 
     try {
       await _initializePeerConnection(callId, isCaller: true);
-      await _startLocalAudio();
+      await _startLocalMedia(video: isVideo);
 
-      final offer = await _peerConnection!.createOffer();
+      final offer = await _peerConnection!.createOffer(
+        isVideo
+            ? <String, dynamic>{
+                'offerToReceiveAudio': true,
+                'offerToReceiveVideo': true,
+              }
+            : <String, dynamic>{},
+      );
       _logAudioDirections('local offer', offer.sdp);
       await _peerConnection!.setLocalDescription(offer);
       await callReference.update({
@@ -310,7 +362,7 @@ class VoiceCallService {
           'updatedAt': FieldValue.serverTimestamp(),
         });
       } catch (_) {
-        // Keep the original setup error; cleanup still releases the mic.
+        // Keep the original setup error; cleanup still releases the mic/camera.
       } finally {
         await cleanup();
       }
@@ -327,8 +379,12 @@ class VoiceCallService {
     if (_activeCallId != null && _activeCallId != call.id) {
       throw const VoiceCallException('You are already in another call.');
     }
+    final isVideo = call.isVideo;
     await cleanup();
     await requestMicrophonePermission();
+    if (isVideo) {
+      await requestCameraPermission();
+    }
     final callReference = _calls.doc(call.id);
     final offerData = await _firestore.runTransaction<Map<String, dynamic>>((
       transaction,
@@ -358,12 +414,15 @@ class VoiceCallService {
     });
 
     _activeCallId = call.id;
+    _activeCallType = call.callType;
+    _videoEnabled = isVideo;
+    _isFrontCamera = true;
     try {
       await _initializePeerConnection(call.id, isCaller: false);
-      // Add the microphone before applying the offer. In Unified Plan a track
+      // Add local media before applying the offer. In Unified Plan a track
       // added after the offer would land on a new m-line that an answer cannot
       // negotiate, leaving the receiver silent.
-      await _startLocalAudio();
+      await _startLocalMedia(video: isVideo);
       await _peerConnection!.setRemoteDescription(
         RTCSessionDescription(
           offerData['sdp'] as String?,
@@ -377,7 +436,14 @@ class VoiceCallService {
         collectionName: 'callerCandidates',
       );
 
-      final answer = await _peerConnection!.createAnswer();
+      final answer = await _peerConnection!.createAnswer(
+        isVideo
+            ? <String, dynamic>{
+                'offerToReceiveAudio': true,
+                'offerToReceiveVideo': true,
+              }
+            : <String, dynamic>{},
+      );
       _logAudioDirections('local answer', answer.sdp);
       await _peerConnection!.setLocalDescription(answer);
       await callReference.update({
@@ -495,11 +561,14 @@ class VoiceCallService {
   void _attachRemoteStream(MediaStream stream) {
     _remoteStream = stream;
     debugPrint(
-      'Voice call remote stream: audio=${stream.getAudioTracks().length} '
+      'Call remote stream: audio=${stream.getAudioTracks().length} '
       'video=${stream.getVideoTracks().length}',
     );
     final renderer = _remoteRenderer;
     if (renderer == null) return;
+    // For video calls the visible UI renderer plays the stream; avoid attaching
+    // the same web stream to the hidden audio renderer to prevent double audio.
+    if (_activeCallType == 'video' && kIsWeb) return;
     renderer.srcObject = stream;
     // The web renderer creates a hidden <audio> element. Force it unmuted so
     // the far end is always audible even if the plugin marks it as local.
@@ -511,32 +580,45 @@ class VoiceCallService {
     }
   }
 
-  Future<void> _startLocalAudio() async {
+  Future<void> _startLocalMedia({required bool video}) async {
     final peerConnection = _peerConnection;
     if (peerConnection == null) {
       throw const VoiceCallException('The call connection is not ready.');
     }
 
     var stream = _localStream;
-    if (stream == null || stream.getAudioTracks().isEmpty) {
-      stream = await navigator.mediaDevices.getUserMedia({
+    final needsVideo = video;
+    final hasAudio = stream != null && stream.getAudioTracks().isNotEmpty;
+    final hasVideo = stream != null && stream.getVideoTracks().isNotEmpty;
+    if (stream == null || !hasAudio || (needsVideo && !hasVideo)) {
+      final constraints = <String, dynamic>{
         'audio': {
           'echoCancellation': true,
           'noiseSuppression': true,
           'autoGainControl': true,
         },
-        'video': false,
-      });
+        'video': needsVideo
+            ? {
+                'facingMode': _isFrontCamera ? 'user' : 'environment',
+                'width': {'ideal': 1280},
+                'height': {'ideal': 720},
+              }
+            : false,
+      };
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
       _localStream = stream;
     }
 
-    // Make sure the current peer connection really has our microphone. This
-    // guards against a stale stream from a previous call being reused without
-    // any sender attached, which produces one-way audio.
-    final tracks = stream.getAudioTracks();
+    // Make sure the current peer connection really has our media. This guards
+    // against a stale stream from a previous call being reused without any
+    // sender attached, which produces one-way audio/video.
     final senders = await peerConnection.getSenders();
-    for (final track in tracks) {
-      track.enabled = !_muted;
+    for (final track in stream.getTracks()) {
+      if (track.kind == 'audio') {
+        track.enabled = !_muted;
+      } else if (track.kind == 'video') {
+        track.enabled = _videoEnabled;
+      }
       final alreadySending = senders.any(
         (sender) => sender.track?.id == track.id,
       );
@@ -551,7 +633,10 @@ class VoiceCallService {
         debugPrint('Could not reset the microphone mute state: $error');
       }
     }
-    debugPrint('Voice call local audio tracks: ${tracks.length}');
+    debugPrint(
+      'Call local media: audio=${stream.getAudioTracks().length} '
+      'video=${stream.getVideoTracks().length}',
+    );
     await _applyAudioRouting();
   }
 
@@ -924,6 +1009,9 @@ class VoiceCallService {
     _appliedCandidates.clear();
     _activeCallId = null;
     _muted = false;
+    _videoEnabled = true;
+    _isFrontCamera = true;
+    _activeCallType = 'voice';
   }
 
   Future<void> setMuted(bool muted) async {
@@ -961,6 +1049,28 @@ class VoiceCallService {
   }
 
   bool get isMuted => _muted;
+
+  Future<void> setVideoEnabled(bool enabled) async {
+    _videoEnabled = enabled;
+    final tracks = _localStream?.getVideoTracks() ?? const <MediaStreamTrack>[];
+    for (final track in tracks) {
+      track.enabled = enabled;
+    }
+  }
+
+  Future<void> switchCamera() async {
+    final tracks = _localStream?.getVideoTracks() ?? const <MediaStreamTrack>[];
+    if (tracks.isEmpty) {
+      throw const VoiceCallException('No camera is available for this call.');
+    }
+    final track = tracks.first;
+    try {
+      await Helper.switchCamera(track);
+      _isFrontCamera = !_isFrontCamera;
+    } catch (error) {
+      throw VoiceCallException('Could not switch camera: $error');
+    }
+  }
 
   void dispose() {
     final renderer = _remoteRenderer;
