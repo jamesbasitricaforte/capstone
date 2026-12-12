@@ -1229,8 +1229,9 @@ class _MarketplaceScreenState extends State<MarketplaceScreen>
       if (files.isEmpty) return;
       final file = files.single;
       final imageBytes = await file.readAsBytes();
-      if (imageBytes.isEmpty || !hasSupportedImageSignature(imageBytes)) {
-        throw const FormatException('Choose a valid image.');
+      final uploadProblem = imageUploadProblem(imageBytes);
+      if (uploadProblem != null) {
+        throw FormatException(uploadProblem);
       }
       final compressedBytes = await compute(
         compressProfilePhotoForFirestore,
@@ -6212,15 +6213,13 @@ class _NewListingDialogState extends State<_NewListingDialog> {
       if (result.isEmpty) return;
       final file = result.single;
       final bytes = await file.readAsBytes();
-      if (bytes.isEmpty ||
-          bytes.length > maxFirestoreImageBytes ||
-          !hasSupportedImageSignature(bytes)) {
+      final uploadProblem = imageUploadProblem(
+        bytes,
+        maxBytes: maxFirestoreImageBytes,
+      );
+      if (uploadProblem != null) {
         if (mounted) {
-          setState(() {
-            _formError = bytes.isEmpty
-                ? 'Choose a valid image.'
-                : 'Choose an image file that is 5 MB or smaller.';
-          });
+          setState(() => _formError = uploadProblem);
         }
         return;
       }

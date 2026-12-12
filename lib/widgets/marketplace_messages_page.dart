@@ -192,9 +192,9 @@ class _MarketplaceConversationDialogState
       if (result.isEmpty) return;
       final file = result.single;
       final bytes = await file.readAsBytes();
-      if (bytes.length > 5 * 1024 * 1024 ||
-          !hasSupportedImageSignature(bytes)) {
-        setState(() => _sendError = 'Images must be 5 MB or smaller.');
+      final uploadProblem = imageUploadProblem(bytes);
+      if (uploadProblem != null) {
+        setState(() => _sendError = uploadProblem);
         return;
       }
       setState(() {

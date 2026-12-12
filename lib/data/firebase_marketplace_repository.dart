@@ -1599,11 +1599,12 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
     required Uint8List imageBytes,
     required String imageName,
   }) async {
-    if (imageBytes.isEmpty ||
-        imageBytes.length > maxFirestoreProfilePhotoBytes) {
-      throw const MarketplaceApiException(
-        'Choose a profile photo that fits within Firestore limits.',
-      );
+    final uploadProblem = imageUploadProblem(
+      imageBytes,
+      maxBytes: maxFirestoreProfilePhotoBytes,
+    );
+    if (uploadProblem != null) {
+      throw MarketplaceApiException(uploadProblem);
     }
     final user = _auth.currentUser;
     if (user == null) {
@@ -1906,6 +1907,12 @@ class FirebaseMarketplaceRepository extends InMemoryMarketplaceRepository {
         throw const MarketplaceApiException(
           'Messages can contain up to 2,000 characters.',
         );
+      }
+      if (imageBytes != null && imageBytes.isNotEmpty) {
+        final uploadProblem = imageUploadProblem(imageBytes);
+        if (uploadProblem != null) {
+          throw MarketplaceApiException(uploadProblem);
+        }
       }
       final imageChunks = imageBytes == null
           ? const <Uint8List>[]

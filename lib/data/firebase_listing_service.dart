@@ -4,6 +4,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
 import 'firestore_image_compressor.dart';
+import 'security_validation.dart';
 import '../models/produce_listing.dart';
 
 class FirebaseListingService {
@@ -24,6 +25,15 @@ class FirebaseListingService {
     }
     _rejectLocalMedia(listing);
     final imageBytes = listing.imageBytes;
+    if (imageBytes != null && imageBytes.isNotEmpty) {
+      final uploadProblem = imageUploadProblem(
+        imageBytes,
+        maxBytes: maxFirestoreImageBytes,
+      );
+      if (uploadProblem != null) {
+        throw ArgumentError(uploadProblem);
+      }
+    }
     final imageChunks = imageBytes == null
         ? const <Uint8List>[]
         : splitFirestoreImageBytes(imageBytes);

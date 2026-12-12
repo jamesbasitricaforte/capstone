@@ -31,10 +31,9 @@ Uint8List _compressImageForFirestore(
   required int maxBytes,
   required String failureMessage,
 }) {
-  if (!hasSupportedImageSignature(bytes)) {
-    throw const FormatException(
-      'Choose a supported JPG, PNG, GIF, or WebP image.',
-    );
+  final uploadProblem = imageUploadProblem(bytes);
+  if (uploadProblem != null) {
+    throw FormatException(uploadProblem);
   }
   final decoded = img.decodeImage(bytes);
   if (decoded == null) {

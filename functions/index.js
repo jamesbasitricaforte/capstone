@@ -18,6 +18,11 @@ const {
 initializeApp();
 
 const REGION = "us-central1";
+
+// App Check enforcement stays off until Firebase Console enrollment and a
+// monitor-mode review are complete. Set ENFORCE_APP_CHECK=true when ready.
+const ENFORCE_APP_CHECK = process.env.ENFORCE_APP_CHECK === "true";
+const callableOptions = { region: REGION, enforceAppCheck: ENFORCE_APP_CHECK };
 const db = getFirestore();
 
 function actorDetails(request, uid) {
@@ -64,7 +69,7 @@ async function addAdminNotification(
   }
 }
 
-exports.reviewVendorApplication = onCall({ region: REGION }, async (request) => {
+exports.reviewVendorApplication = onCall(callableOptions, async (request) => {
   const adminUid = requireAdmin(request);
   const userId = requiredText(request.data?.userId, "User ID", 128);
   const { decision, reason } = validateVendorDecision(
@@ -114,7 +119,7 @@ exports.reviewVendorApplication = onCall({ region: REGION }, async (request) => 
   return { success: true };
 });
 
-exports.setUserAccountStatus = onCall({ region: REGION }, async (request) => {
+exports.setUserAccountStatus = onCall(callableOptions, async (request) => {
   const adminUid = requireAdmin(request);
   const userId = requiredText(request.data?.userId, "User ID", 128);
   const status = validateAccountStatus(request.data?.status);
@@ -169,7 +174,7 @@ exports.setUserAccountStatus = onCall({ region: REGION }, async (request) => {
   return { success: true };
 });
 
-exports.moderateListing = onCall({ region: REGION }, async (request) => {
+exports.moderateListing = onCall(callableOptions, async (request) => {
   const adminUid = requireAdmin(request);
   const listingId = requiredText(request.data?.listingId, "Listing ID", 128);
   const { status, reason } = validateListingStatus(
@@ -204,7 +209,7 @@ exports.moderateListing = onCall({ region: REGION }, async (request) => {
   return { success: true };
 });
 
-exports.updateMarketplaceReport = onCall({ region: REGION }, async (request) => {
+exports.updateMarketplaceReport = onCall(callableOptions, async (request) => {
   const adminUid = requireAdmin(request);
   const reportId = requiredText(request.data?.reportId, "Report ID", 128);
   const { status, remark } = validateReportUpdate(
@@ -248,7 +253,7 @@ exports.updateMarketplaceReport = onCall({ region: REGION }, async (request) => 
   return { success: true };
 });
 
-exports.markAdminNotificationRead = onCall({ region: REGION }, async (request) => {
+exports.markAdminNotificationRead = onCall(callableOptions, async (request) => {
   requireAdmin(request);
   const notificationId = requiredText(
     request.data?.notificationId,
